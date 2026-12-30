@@ -11,6 +11,7 @@ import pytest
 
 from collabchat_backend import colab_bridge as cb_mod
 from collabchat_backend.colab_bridge import ColabBridge
+from collabchat_backend.gpu_catalog import GPU_CATALOG
 
 
 class _FakeCreds:
@@ -69,9 +70,11 @@ async def test_verify_all_permissions_and_expiration_matrix(
     assert report.oauth2.status == "ok"
     assert report.ssh_key.status == "ok"
     assert report.compute_units.status == "ok"
-    assert "634.59 CU" in report.compute_units.summary
+    assert "634.6" in report.compute_units.summary
+    assert report.drive_access.status == "info"
+    assert report.overall_status == "ready"
     assert len(report.expiration_matrix) == 5
-    assert any("764086051850" in item.lifetime for item in report.expiration_matrix)
+    assert any("6 months" in item.lifetime for item in report.expiration_matrix)
 
 
 async def test_get_usage_computes_hours_by_gpu(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -89,7 +92,7 @@ async def test_get_usage_computes_hours_by_gpu(monkeypatch: pytest.MonkeyPatch) 
     usage = await bridge.get_usage()
     assert usage.balance == 100.0
     assert usage.estimated_hours_by_gpu["CPU"] == 1000.0
-    assert usage.estimated_hours_by_gpu["T4"] == round(100.0 / 1.96, 1)
+    assert usage.estimated_hours_by_gpu["T4"] == round(100.0 / GPU_CATALOG["T4"].est_cu_per_hour, 1)
     assert usage.estimated_hours_by_gpu["L4"] == round(100.0 / 4.82, 1)
 
 
@@ -106,6 +109,9 @@ def _install_fake_runtime(
         kernel_id="k1",
         session_id="sid1",
     )
+    # The real store is the user's own colab CLI session file.
+    monkeypatch.setattr(cb_mod.colab_state, "_store", MagicMock(), raising=False)
+    monkeypatch.setattr(cb_mod.colab_state, "_history", MagicMock(), raising=False)
     monkeypatch.setattr(bridge, "_get_fresh_session_sync", lambda _name: fake_session)
     monkeypatch.setattr(bridge, "_load_credentials_non_interactive", lambda: (_FakeCreds(), None))
 

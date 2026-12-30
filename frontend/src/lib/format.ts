@@ -7,11 +7,11 @@ export function formatBytes(bytes: number | null | undefined): string {
   const units = ["B", "KB", "MB", "GB", "TB"];
   let val = bytes;
   let idx = 0;
-  while (val >= 1024 && idx < units.length - 1) {
-    val /= 1024;
+  while (val >= 1000 && idx < units.length - 1) {
+    val /= 1000;
     idx += 1;
   }
-  const decimals = idx >= 3 ? 2 : idx >= 1 ? 1 : 0;
+  const decimals = idx >= 3 ? 1 : 0;
   return `${val.toFixed(decimals)} ${units[idx]}`;
 }
 
@@ -23,13 +23,6 @@ export function formatVram(mb: number | null | undefined): string {
     return `${Math.round(mb)} MB`;
   }
   return `${(mb / 1024).toFixed(1)} GB`;
-}
-
-export function formatCu(cu: number | null | undefined, showUnit = true): string {
-  if (cu === null || cu === undefined || Number.isNaN(cu)) {
-    return showUnit ? "0.00 CU" : "0.00";
-  }
-  return showUnit ? `${cu.toFixed(2)} CU` : cu.toFixed(2);
 }
 
 export function formatNumber(n: number | null | undefined): string {
@@ -79,43 +72,39 @@ export function formatRelativeTime(iso: string | null | undefined): string {
   return `${Math.floor(diffSec / 86400)}d ago`;
 }
 
-export function getFitBadgeStyle(fit: VramFitLevel): {
-  label: string;
-  shortLabel: string;
-  className: string;
-  barClass: string;
-} {
-  switch (fit) {
-    case "full_gpu":
-      return {
-        label: "Full GPU Offload",
-        shortLabel: "Full GPU",
-        className:
-          "bg-emerald-500/15 text-emerald-400 border border-emerald-500/35",
-        barClass: "bg-emerald-500",
-      };
-    case "tight_fit":
-      return {
-        label: "Tight Fit",
-        shortLabel: "Tight Fit",
-        className: "bg-amber-500/15 text-amber-400 border border-amber-500/35",
-        barClass: "bg-amber-500",
-      };
-    case "partial_offload":
-      return {
-        label: "Partial Offload",
-        shortLabel: "Partial",
-        className:
-          "bg-orange-500/15 text-orange-400 border border-orange-500/35",
-        barClass: "bg-orange-500",
-      };
-    case "too_large":
-    default:
-      return {
-        label: "Too Large",
-        shortLabel: "Too Large",
-        className: "bg-rose-500/15 text-rose-400 border border-rose-500/35",
-        barClass: "bg-rose-500",
-      };
+export type Tone = "ok" | "warn" | "bad" | "accent" | "neutral";
+
+export const FIT_LABEL: Record<VramFitLevel, { text: string; tone: Tone; hint: string }> = {
+  full_gpu: { text: "Fits", tone: "ok", hint: "Runs fully on the GPU" },
+  tight_fit: { text: "Tight", tone: "warn", hint: "Fits, with little room for a longer context" },
+  partial_offload: { text: "Partly CPU", tone: "warn", hint: "Part of the model runs on the CPU, so it is slow" },
+  too_large: { text: "Too large", tone: "bad", hint: "Needs a bigger GPU or a smaller quantization" },
+};
+
+/** VRAM estimate for weights plus KV cache; mirrors the backend's rule of thumb. */
+export function estimateFit(
+  sizeGb: number,
+  vramGb: number,
+  contextLength: number,
+  kvCacheQuant = "q8_0"
+): { fit: VramFitLevel; vramGb: number } {
+  const kvFactor = kvCacheQuant === "q4_0" ? 0.55 : kvCacheQuant === "q8_0" ? 0.75 : 1;
+  const kv = Math.max(0.8, (contextLength / 8192) * (0.9 + sizeGb * 0.045) * kvFactor);
+  const need = sizeGb * 1.08 + kv;
+  const ratio = vramGb > 0 ? need / vramGb : Infinity;
+  const fit: VramFitLevel =
+    ratio <= 0.85 ? "full_gpu" : ratio <= 0.98 ? "tight_fit" : ratio <= 1.45 ? "partial_offload" : "too_large";
+  return { fit, vramGb: need };
+}
+
+export function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+export async function openExternal(url: string): Promise<void> {
+  if (window.collabChatDesktop) {
+    await window.collabChatDesktop.openExternal(url);
+  } else {
+    window.open(url, "_blank", "noopener,noreferrer");
   }
 }

@@ -6,7 +6,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-HealthLevel = Literal["ok", "warn", "error"]
+HealthLevel = Literal["ok", "info", "warn", "error"]
 GpuTier = Literal["CPU", "T4", "L4", "G4", "A100", "H100"]
 EngineType = Literal["llama.cpp", "vllm"]
 StorageMode = Literal["stage_nvme", "direct_drive"]
@@ -168,7 +168,7 @@ class EngineStatus(BaseModel):
     storage_mode: StorageMode = "stage_nvme"
     tunnel_connected: bool = False
     tunnel_local_port: int = 18080
-    remote_port: int = 8080
+    remote_port: int = 28080
     context_length: int = 8192
     gpu_layers: int = -1
     flash_attention: bool = True
@@ -178,6 +178,7 @@ class EngineStatus(BaseModel):
     last_activity_at: str | None = None
     started_at: str | None = None
     progress_message: str = ""
+    progress_pct: float | None = None
     error_message: str | None = None
 
 
@@ -191,6 +192,7 @@ class LoadModelRequest(BaseModel):
     model_path: str | None = None
     hf_repo_id: str | None = None
     hf_filename: str | None = None
+    hf_mmproj_filename: str | None = None
     mmproj_path: str | None = None
     storage_mode: StorageMode = "stage_nvme"
     context_length: int = 8192
@@ -267,6 +269,7 @@ class HubModelSummary(BaseModel):
     downloads: int = 0
     likes: int = 0
     params_b: float | None = None
+    context_length: int | None = None
     is_unsloth: bool = False
     is_gguf: bool = True
     supports_reasoning: bool = False
@@ -326,6 +329,7 @@ class DownloadJob(BaseModel):
     id: str
     repo_id: str
     filename: str
+    mmproj_filename: str | None = None
     target_drive_path: str
     engine_hint: EngineType = "llama.cpp"
     session_name: str
@@ -335,6 +339,7 @@ class DownloadJob(BaseModel):
         "provisioning",
         "mounting_drive",
         "downloading",
+        "finalizing",
         "completed",
         "failed",
         "cancelled",
@@ -419,7 +424,7 @@ class OpenAIServerStatus(BaseModel):
     host: str = "127.0.0.1"
     port: int = 1234
     base_url: str = "http://127.0.0.1:1234/v1"
-    cors_enabled: bool = True
+    cors_enabled: bool = False
     active_model: str | None = None
     tunnel_ready: bool = False
     request_count: int = 0
@@ -428,7 +433,7 @@ class OpenAIServerStatus(BaseModel):
 class StartOpenAIServerRequest(BaseModel):
     host: str = "127.0.0.1"
     port: int = Field(default=1234, ge=1024, le=65535)
-    cors_enabled: bool = True
+    cors_enabled: bool = False
 
 
 class ApiRequestLog(BaseModel):

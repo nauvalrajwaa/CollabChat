@@ -14,7 +14,7 @@ elif [[ "${1:-}" == "--web" ]]; then
 elif [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
   cat <<EOF
 Usage: ./start.sh [--dev | --web]
-  (default)  Build frontend if needed and launch macOS Electron Desktop App
+  (default)  Build the frontend and launch macOS Electron Desktop App
   --dev      Run FastAPI backend + Vite HMR + Electron dev concurrently
   --web      Start FastAPI + Vite and open CollabChat in your browser
 EOF
@@ -88,13 +88,12 @@ elif [[ "$MODE" == "web" ]]; then
   fi
   wait
 else
-  if [[ ! -f "$FRONTEND_DIR/dist/index.html" ]]; then
-    echo "Building frontend bundle..."
-    (
-      cd "$FRONTEND_DIR"
-      npm run build
-    )
-  fi
+  # Always built: it takes seconds, and an old bundle would hide UI changes.
+  echo "Building frontend bundle..."
+  (
+    cd "$FRONTEND_DIR"
+    npm run build
+  )
   echo "Launching CollabChat Desktop App..."
   cd "$ELECTRON_DIR"
   npm start

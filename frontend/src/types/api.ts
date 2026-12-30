@@ -1,4 +1,4 @@
-export type HealthLevel = "ok" | "warn" | "error";
+export type HealthLevel = "ok" | "info" | "warn" | "error";
 export type GpuTier = "CPU" | "T4" | "L4" | "G4" | "A100" | "H100";
 export type EngineType = "llama.cpp" | "vllm";
 export type StorageMode = "stage_nvme" | "direct_drive";
@@ -152,6 +152,7 @@ export interface EngineStatus {
   last_activity_at: string | null;
   started_at: string | null;
   progress_message: string;
+  progress_pct: number | null;
   error_message: string | null;
 }
 
@@ -165,6 +166,7 @@ export interface LoadModelRequest {
   model_path?: string | null;
   hf_repo_id?: string | null;
   hf_filename?: string | null;
+  hf_mmproj_filename?: string | null;
   mmproj_path?: string | null;
   storage_mode: StorageMode;
   context_length: number;
@@ -232,6 +234,7 @@ export interface HubModelSummary {
   downloads: number;
   likes: number;
   params_b: number | null;
+  context_length: number | null;
   is_unsloth: boolean;
   is_gguf: boolean;
   supports_reasoning: boolean;
@@ -291,6 +294,7 @@ export interface DownloadJob {
   id: string;
   repo_id: string;
   filename: string;
+  mmproj_filename: string | null;
   target_drive_path: string;
   engine_hint: EngineType;
   session_name: string;
@@ -300,6 +304,7 @@ export interface DownloadJob {
     | "provisioning"
     | "mounting_drive"
     | "downloading"
+    | "finalizing"
     | "completed"
     | "failed"
     | "cancelled";
@@ -402,10 +407,9 @@ export interface AppSettingsModel {
 
 export interface CollabChatDesktopBridge {
   backendUrl: string;
-  platform: string;
-  appVersion: string;
-  isElectron: boolean;
   openExternal: (url: string) => Promise<void>;
+  /** Calls back when Settings is chosen in the app menu. Returns the unsubscribe function. */
+  onOpenSettings: (callback: () => void) => () => void;
 }
 
 declare global {

@@ -1,407 +1,351 @@
-const { app, BrowserWindow, Menu, dialog, ipcMain, shell } = require("electron");
-const { spawn } = require("node:child_process");
-const fs = require("node:fs");
+const { app, BrowserWindow, Menu, dialog, ipcMain, net, protocol, shell } = require("electron");
 const path = require("node:path");
+const { pathToFileURL } = require("node:url");
+const { Backend } = require("./backend.cjs");
 
-const BACKEND_HOST = "127.0.0.1";
-const BACKEND_PORT = Number(process.env.COLLABCHAT_PORT || 8765);
-const BACKEND_URL = `http://${BACKEND_HOST}:${BACKEND_PORT}`;
+const APP_ORIGIN = "app://collabchat";
 const DEV_UI_URL = process.env.COLLABCHAT_DEV_URL || "http://127.0.0.1:5173";
-const IS_DEV = process.env.COLLABCHAT_DEV === "1";
+const IS_DEV = process.env.COLLABCHAT_DEV === "1" && !app.isPackaged;
+// Uploads to Google Drive have to finish before a VM can go.
+const STOP_VMS_TIMEOUT_MS = 300_000;
+
+const root = path.resolve(__dirname, "..");
+const paths = app.isPackaged
+  ? {
+      python: path.join(process.resourcesPath, "python", "bin", "python3"),
+      backend: path.join(process.resourcesPath, "backend"),
+      renderer: path.join(app.getAppPath(), "renderer"),
+    }
+  : {
+      python: path.join(root, "backend", ".venv", "bin", "python"),
+      backend: path.join(root, "backend"),
+      renderer: path.join(root, "frontend", "dist"),
+    };
 
 let mainWindow = null;
-let backendProcess = null;
-let quitConfirmed = false;
-let isCheckingQuit = false;
+/** @type {Backend | null} */
+let backend = null;
+/** "running", "asking" (quit dialog or VM shutdown in progress), or "done". */
+let quitState = "running";
 
-function resolveBackendDir() {
-  if (app.isPackaged) {
-    return path.join(process.resourcesPath, "backend");
-  }
-  return path.resolve(__dirname, "..", "backend");
+protocol.registerSchemesAsPrivileged([
+  { scheme: "app", privileges: { standard: true, secure: true, supportFetchAPI: true } },
+]);
+
+function backendUrl() {
+  // In dev mode the backend is started separately, with reload.
+  return backend?.url || "http://127.0.0.1:8765";
 }
 
-function resolveRendererEntry() {
-  if (app.isPackaged) {
-    return path.join(app.getAppPath(), "renderer", "index.html");
-  }
-  return path.resolve(__dirname, "..", "frontend", "dist", "index.html");
+function uiUrl() {
+  return IS_DEV ? DEV_UI_URL : `${APP_ORIGIN}/`;
 }
 
-async function fetchJsonWithTimeout(url, options = {}, timeoutMs = 2500) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetch(url, { ...options, signal: controller.signal });
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status}`);
+function contentSecurityPolicy() {
+  return [
+    "default-src 'self'",
+    `connect-src 'self' ${backendUrl()}`,
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data:",
+    "font-src 'self' data:",
+    "object-src 'none'",
+    "base-uri 'none'",
+    "form-action 'none'",
+    "frame-ancestors 'none'",
+  ].join("; ");
+}
+
+/** Serves the built UI. A real origin (unlike file://) lets the backend accept only this app. */
+function serveRenderer() {
+  protocol.handle("app", async (request) => {
+    const { host, pathname } = new URL(request.url);
+    const file = path.normalize(
+      path.join(paths.renderer, pathname === "/" ? "index.html" : decodeURIComponent(pathname))
+    );
+    if (host !== "collabchat" || !file.startsWith(paths.renderer + path.sep)) {
+      return new Response("Not found", { status: 404 });
     }
-    return await res.json();
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-async function isBackendHealthy() {
-  try {
-    const health = await fetchJsonWithTimeout(`${BACKEND_URL}/api/health`, {}, 1500);
-    return health && health.status === "ok";
-  } catch {
-    return false;
-  }
-}
-
-function startBackendSidecar() {
-  if (backendProcess) return;
-  const backendDir = resolveBackendDir();
-  const venvUvicorn = path.join(backendDir, ".venv", "bin", "uvicorn");
-
-  let cmd = "uv";
-  let args = [
-    "run",
-    "--project",
-    backendDir,
-    "uvicorn",
-    "collabchat_backend.main:app",
-    "--host",
-    BACKEND_HOST,
-    "--port",
-    String(BACKEND_PORT),
-  ];
-
-  if (fs.existsSync(venvUvicorn)) {
-    cmd = venvUvicorn;
-    args = [
-      "collabchat_backend.main:app",
-      "--host",
-      BACKEND_HOST,
-      "--port",
-      String(BACKEND_PORT),
-    ];
-  }
-
-  backendProcess = spawn(cmd, args, {
-    cwd: backendDir,
-    env: {
-      ...process.env,
-      PYTHONUNBUFFERED: "1",
-    },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-
-  backendProcess.stdout?.on("data", (chunk) => {
-    process.stdout.write(`[backend] ${chunk}`);
-  });
-
-  backendProcess.stderr?.on("data", (chunk) => {
-    process.stderr.write(`[backend] ${chunk}`);
-  });
-
-  backendProcess.on("exit", (code) => {
-    console.log(`[electron] Backend process exited with code ${code}`);
-    backendProcess = null;
+    const res = await net.fetch(pathToFileURL(file).toString());
+    const headers = new Headers(res.headers);
+    headers.set("Content-Security-Policy", contentSecurityPolicy());
+    return new Response(res.body, { status: res.status, headers });
   });
 }
 
-async function waitForBackendReady(maxWaitMs = 30000) {
-  const start = Date.now();
-  while (Date.now() - start < maxWaitMs) {
-    if (await isBackendHealthy()) {
-      return true;
-    }
-    await new Promise((r) => setTimeout(r, 350));
-  }
-  return false;
+async function openExternal(url) {
+  const { protocol: scheme, href } = new URL(String(url));
+  if (scheme !== "https:" && scheme !== "http:") throw new Error("Only web links can be opened.");
+  await shell.openExternal(href);
 }
 
-function stopBackendSidecar() {
-  if (!backendProcess) return;
-  const proc = backendProcess;
-  backendProcess = null;
-  try {
-    proc.kill("SIGTERM");
-    setTimeout(() => {
-      try {
-        if (!proc.killed) proc.kill("SIGKILL");
-      } catch {
-        // Already exited
-      }
-    }, 2500);
-  } catch {
-    // Ignore errors on shutdown
-  }
+/** Shows a question as a sheet on the window, or on its own while there is no window. */
+function ask(options) {
+  if (!mainWindow) return dialog.showMessageBox(options);
+  mainWindow.show();
+  return dialog.showMessageBox(mainWindow, options);
 }
 
-function getSplashHtml() {
-  return `<!doctype html>
-<html>
-<head>
-  <meta charset="utf-8" />
-  <style>
-    html, body {
-      margin: 0;
-      height: 100%;
-      background: #0F172A;
-      color: #F8FAFC;
-      font-family: -apple-system, BlinkMacSystemFont, "IBM Plex Sans", sans-serif;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      -webkit-app-region: drag;
-      user-select: none;
-    }
-    .wrap {
-      text-align: center;
-    }
-    .badge {
-      width: 52px;
-      height: 52px;
-      margin: 0 auto 16px;
-      border-radius: 14px;
-      background: rgba(34, 197, 94, 0.14);
-      border: 1px solid rgba(34, 197, 94, 0.45);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-    }
-    .spinner {
-      width: 22px;
-      height: 22px;
-      border: 2.5px solid rgba(34, 197, 94, 0.25);
-      border-top-color: #22C55E;
-      border-radius: 50%;
-      animation: spin 0.8s linear infinite;
-    }
-    .title {
-      font-size: 16px;
-      font-weight: 600;
-      letter-spacing: -0.01em;
-    }
-    .sub {
-      margin-top: 6px;
-      font-size: 12px;
-      color: #94A3B8;
-      font-family: ui-monospace, Menlo, monospace;
-    }
-    @keyframes spin {
-      to { transform: rotate(360deg); }
-    }
-  </style>
-</head>
-<body>
-  <div class="wrap">
-    <div class="badge"><div class="spinner"></div></div>
-    <div class="title">CollabChat</div>
-    <div class="sub">Starting local Colab GPU studio sidecar...</div>
-  </div>
-</body>
-</html>`;
+function page(text) {
+  return `data:text/html;charset=utf-8,${encodeURIComponent(`<!doctype html><meta charset="utf-8">
+<style>
+  html{color-scheme:dark;height:100%;background:#1c1c1e;color:#a0a0a9;font:13px -apple-system;-webkit-app-region:drag;user-select:none}
+  body{height:100%;margin:0;display:flex;align-items:center;justify-content:center}
+</style><body>${text}</body>`)}`;
 }
 
-function buildMacMenu() {
-  const isMac = process.platform === "darwin";
-  const template = [
-    ...(isMac
-      ? [
+function buildMenu() {
+  const openSettings = () => mainWindow?.webContents.send("collabchat:open-settings");
+  const devItems = [{ role: "reload" }, { role: "toggleDevTools" }, { type: "separator" }];
+  Menu.setApplicationMenu(
+    Menu.buildFromTemplate([
+      {
+        label: app.name,
+        submenu: [
+          { role: "about" },
+          { type: "separator" },
+          { label: "Settings…", accelerator: "Cmd+,", click: openSettings },
+          { type: "separator" },
+          { role: "services" },
+          { type: "separator" },
+          { role: "hide" },
+          { role: "hideOthers" },
+          { role: "unhide" },
+          { type: "separator" },
+          { role: "quit" },
+        ],
+      },
+      { role: "editMenu" },
+      {
+        label: "View",
+        submenu: [
+          ...(app.isPackaged ? [] : devItems),
+          { role: "resetZoom" },
+          { role: "zoomIn" },
+          { role: "zoomOut" },
+          { type: "separator" },
+          { role: "togglefullscreen" },
+        ],
+      },
+      { role: "windowMenu" },
+      {
+        role: "help",
+        submenu: [
           {
-            label: app.name,
-            submenu: [
-              { role: "about" },
-              { type: "separator" },
-              { role: "services" },
-              { type: "separator" },
-              { role: "hide" },
-              { role: "hideOthers" },
-              { role: "unhide" },
-              { type: "separator" },
-              { role: "quit" },
-            ],
+            label: "CollabChat on GitHub",
+            click: () => void openExternal("https://github.com/nauvalrajwaa/CollabChat"),
           },
-        ]
-      : []),
-    {
-      label: "Edit",
-      submenu: [
-        { role: "undo" },
-        { role: "redo" },
-        { type: "separator" },
-        { role: "cut" },
-        { role: "copy" },
-        { role: "paste" },
-        { role: "selectAll" },
-      ],
-    },
-    {
-      label: "View",
-      submenu: [
-        { role: "reload" },
-        { role: "forceReload" },
-        { role: "toggleDevTools" },
-        { type: "separator" },
-        { role: "resetZoom" },
-        { role: "zoomIn" },
-        { role: "zoomOut" },
-        { type: "separator" },
-        { role: "togglefullscreen" },
-      ],
-    },
-    {
-      label: "Window",
-      submenu: [
-        { role: "minimize" },
-        { role: "zoom" },
-        ...(isMac ? [{ type: "separator" }, { role: "front" }] : [{ role: "close" }]),
-      ],
-    },
-    {
-      role: "help",
-      submenu: [
-        {
-          label: "CollabChat Repository",
-          click: () => {
-            void shell.openExternal("https://github.com/nauvalrajwaa/CollabChat");
+          {
+            label: "Show Log File",
+            click: () => shell.showItemInFolder(path.join(app.getPath("logs"), "backend.log")),
           },
-        },
-      ],
-    },
-  ];
-  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+        ],
+      },
+    ])
+  );
+}
+
+/** Starts the backend, letting the user retry. Resolves to false when they give up. */
+async function startBackend() {
+  for (;;) {
+    try {
+      await backend.start();
+      return true;
+    } catch (err) {
+      const { response } = await ask({
+        type: "error",
+        message: "CollabChat could not start its local service",
+        detail: `${err.message}\n\nDetails are in the log file.`,
+        buttons: ["Try Again", "Show Log", "Quit"],
+        cancelId: 2,
+      });
+      if (response === 1) shell.showItemInFolder(backend.options.logFile);
+      if (response === 2) return false;
+    }
+  }
+}
+
+async function onBackendCrash(code) {
+  if (quitState === "done") return;
+  const { response } = await ask({
+    type: "error",
+    message: "CollabChat's local service stopped",
+    detail: `Exit code ${code}. A running Colab VM keeps using compute units until it is stopped, so restart the service to check.`,
+    buttons: ["Restart", "Quit"],
+    cancelId: 1,
+  });
+  if (response === 0 && (await startBackend())) {
+    // The port may differ, and the page learns it only when the window is created.
+    const old = mainWindow;
+    await createWindow();
+    old?.destroy();
+  } else {
+    finishQuit();
+  }
 }
 
 async function createWindow() {
-  mainWindow = new BrowserWindow({
-    width: 1440,
-    height: 920,
-    minWidth: 1080,
-    minHeight: 700,
-    backgroundColor: "#0F172A",
+  const window = new BrowserWindow({
+    width: 1280,
+    height: 840,
+    minWidth: 960,
+    minHeight: 620,
+    backgroundColor: "#1c1c1e",
     titleBarStyle: "hiddenInset",
-    trafficLightPosition: { x: 14, y: 15 },
+    trafficLightPosition: { x: 15, y: 15 },
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),
+      additionalArguments: [`--collabchat-backend=${backendUrl()}`],
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
     },
   });
+  mainWindow = window;
 
-  await mainWindow.loadURL(
-    `data:text/html;charset=utf-8,${encodeURIComponent(getSplashHtml())}`
+  window.webContents.setWindowOpenHandler(({ url }) => {
+    openExternal(url).catch((err) => console.error("Link not opened:", err.message));
+    return { action: "deny" };
+  });
+  window.webContents.on("will-navigate", (event, url) => {
+    if (!url.startsWith(uiUrl())) event.preventDefault();
+  });
+  // Closing the only window quits, and quitting asks about running VMs first.
+  window.on("close", (event) => {
+    if (quitState !== "done" && window === mainWindow) {
+      event.preventDefault();
+      app.quit();
+    }
+  });
+  window.webContents.session.setPermissionRequestHandler((_contents, permission, allow) =>
+    allow(permission === "clipboard-sanitized-write")
   );
 
-  const alreadyRunning = await isBackendHealthy();
-  if (!alreadyRunning) {
-    startBackendSidecar();
-    const ready = await waitForBackendReady(30000);
-    if (!ready) {
-      dialog.showErrorBox(
-        "CollabChat Backend Failed to Start",
-        "Timed out waiting for the local Python FastAPI backend on http://127.0.0.1:8765."
-      );
-    }
-  }
-
-  if (IS_DEV) {
-    await mainWindow.loadURL(DEV_UI_URL);
-  } else {
-    const distEntry = resolveRendererEntry();
-    if (fs.existsSync(distEntry)) {
-      await mainWindow.loadFile(distEntry);
-    } else {
-      await mainWindow.loadURL(DEV_UI_URL);
-    }
-  }
-
-  mainWindow.on("closed", () => {
-    mainWindow = null;
-  });
+  await window.loadURL(uiUrl());
 }
 
-ipcMain.handle("collabchat:open-external", async (_event, url) => {
-  if (typeof url !== "string") {
-    throw new Error("Invalid URL");
-  }
-  const parsed = new URL(url);
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new Error("Disallowed URL protocol");
-  }
-  await shell.openExternal(parsed.toString());
-});
+function finishQuit() {
+  quitState = "done";
+  app.quit();
+}
 
-app.whenReady().then(() => {
-  buildMacMenu();
-  void createWindow();
+/** Lists running VMs. Throws when Google cannot be asked. */
+async function runningVms() {
+  const res = await fetch(`${backendUrl()}/api/colab/sessions`, { signal: AbortSignal.timeout(15_000) });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return (await res.json()).sessions;
+}
 
-  app.on("activate", () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      void createWindow();
-    }
+async function stopVms() {
+  const res = await fetch(`${backendUrl()}/api/colab/sessions/stop-all`, {
+    method: "POST",
+    signal: AbortSignal.timeout(STOP_VMS_TIMEOUT_MS),
   });
-});
+  if (!res.ok) throw new Error((await res.json()).detail || `HTTP ${res.status}`);
+}
 
-app.on("window-all-closed", () => {
-  if (process.platform !== "darwin") {
-    app.quit();
+/** Returns false when the user cancelled. */
+async function confirmQuit() {
+  if (!IS_DEV && !backend?.child) return true;
+  let sessions;
+  try {
+    sessions = await runningVms();
+  } catch (err) {
+    const { response } = await ask({
+      type: "warning",
+      message: "Could not check for running Colab VMs",
+      detail: `${err.message}\n\nIf one is running, it keeps using compute units after you quit. You can check at colab.research.google.com.`,
+      buttons: ["Cancel", "Quit Anyway"],
+      defaultId: 0,
+      cancelId: 0,
+    });
+    return response === 1;
   }
-});
+  if (sessions.length === 0) return true;
+
+  const many = sessions.length > 1;
+  const { response } = await ask({
+    type: "warning",
+    message: many ? `${sessions.length} Colab VMs are running` : "A Colab VM is running",
+    detail: many
+      ? "They use compute units until stopped, and CollabChat cannot stop them when idle once you quit."
+      : "It uses compute units until stopped, and CollabChat cannot stop it when idle once you quit.",
+    buttons: [many ? "Stop VMs and Quit" : "Stop VM and Quit", "Cancel", "Leave Running and Quit"],
+    defaultId: 0,
+    cancelId: 1,
+  });
+  if (response === 1) return false;
+  if (response === 2) return true;
+
+  await mainWindow?.loadURL(page("Stopping Colab and finishing uploads to Google Drive…"));
+  try {
+    await stopVms();
+    return true;
+  } catch (err) {
+    const { response: next } = await ask({
+      type: "error",
+      message: "A Colab VM may still be running",
+      detail: `${err.message}\n\nStop it from CollabChat, or at colab.research.google.com.`,
+      buttons: ["Back to CollabChat", "Quit Anyway"],
+      defaultId: 0,
+      cancelId: 0,
+    });
+    if (next === 1) return true;
+    await mainWindow?.loadURL(uiUrl());
+    return false;
+  }
+}
 
 app.on("before-quit", (event) => {
-  if (quitConfirmed || isCheckingQuit) return;
-
+  if (quitState === "done") return;
   event.preventDefault();
-  isCheckingQuit = true;
-
-  (async () => {
-    try {
-      const data = await fetchJsonWithTimeout(
-        `${BACKEND_URL}/api/colab/sessions`,
-        {},
-        2000
-      );
-      const sessions = Array.isArray(data?.sessions) ? data.sessions : [];
-
-      if (sessions.length > 0) {
-        const result = await dialog.showMessageBox(mainWindow || undefined, {
-          type: "warning",
-          title: "Active Colab GPU VMs Running",
-          message: `${sessions.length} Google Colab VM session(s) are still active and burning Compute Units.`,
-          detail:
-            "Stopping active VMs before quitting protects your Colab Compute Units balance.",
-          buttons: [
-            "Stop All VMs & Quit",
-            "Keep VMs Running & Quit",
-            "Cancel",
-          ],
-          defaultId: 0,
-          cancelId: 2,
-        });
-
-        if (result.response === 2) {
-          isCheckingQuit = false;
-          return;
-        }
-        if (result.response === 0) {
-          try {
-            await fetchJsonWithTimeout(
-              `${BACKEND_URL}/api/colab/sessions/stop-all`,
-              { method: "POST" },
-              8000
-            );
-          } catch (err) {
-            console.error("[electron] Failed to stop all sessions on quit:", err);
-          }
-        }
+  if (quitState === "asking") return;
+  quitState = "asking";
+  confirmQuit()
+    .then(async (ok) => {
+      if (!ok) {
+        quitState = "running";
+        return;
       }
-    } catch {
-      // Backend unreachable or no sessions — proceed with quit
+      await backend?.stop();
+      finishQuit();
+    })
+    .catch((err) => {
+      console.error("Quit failed:", err);
+      quitState = "running";
+    });
+});
+
+app.on("second-instance", () => {
+  if (mainWindow?.isMinimized()) mainWindow.restore();
+  mainWindow?.focus();
+});
+
+ipcMain.handle("collabchat:open-external", (_event, url) => openExternal(url));
+
+async function main() {
+  await app.whenReady();
+  buildMenu();
+  if (!IS_DEV) {
+    serveRenderer();
+    backend = new Backend({
+      python: paths.python,
+      cwd: paths.backend,
+      logFile: path.join(app.getPath("logs"), "backend.log"),
+      onCrash: (code) => void onBackendCrash(code),
+    });
+    if (!(await startBackend())) {
+      finishQuit();
+      return;
     }
+  }
+  await createWindow();
+}
 
-    quitConfirmed = true;
-    stopBackendSidecar();
-    app.quit();
-  })();
-});
-
-app.on("will-quit", () => {
-  stopBackendSidecar();
-});
+if (app.requestSingleInstanceLock()) {
+  main().catch((err) => {
+    dialog.showErrorBox("CollabChat could not start", err.message);
+    finishQuit();
+  });
+} else {
+  finishQuit();
+}

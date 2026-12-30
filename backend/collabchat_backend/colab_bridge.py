@@ -104,44 +104,44 @@ def build_expiration_matrix() -> list[TokenLifecycleInfo]:
     """Return factual lifecycle details for every Colab & OAuth2 credential layer."""
     return [
         TokenLifecycleInfo(
-            layer="OAuth2 Access Token",
-            token_type="Bearer (Google OAuth2)",
-            lifetime="1 jam (3600 detik)",
-            auto_refresh=True,
-            notes="Di-refresh otomatis via OS Keychain refresh token sebelum kedaluwarsa.",
-            remediation="Otomatis; tidak perlu tindakan kecuali refresh token dicabut.",
-        ),
-        TokenLifecycleInfo(
-            layer="OAuth2 Refresh Token",
+            layer="Google sign-in (google-colab-cli)",
             token_type="Offline Refresh Token (Keychain)",
-            lifetime="Jangka panjang / hingga 6 bulan idle di production client 764086051850-..., BUKAN 7 hari",
+            lifetime="No fixed expiry; lapses after 6 months unused",
             auto_refresh=False,
-            notes="Tetap aktif selama dipakai berkala, kecuali di-revoke, ganti password Google, atau kebijakan Google Workspace.",
-            remediation="Klik 'Sign in with Google' di Auth Center untuk otorisasi ulang jika dicabut.",
+            notes="Ends early if you revoke access, change your Google password, or a Workspace policy limits it. The 7-day limit for test apps does not apply: google-colab-cli uses a published Google client.",
+            remediation="Sign in again if it is ever revoked.",
         ),
         TokenLifecycleInfo(
-            layer="Runtime Proxy Token",
+            layer="Google session token",
+            token_type="Bearer (Google OAuth2)",
+            lifetime="1 hour",
+            auto_refresh=True,
+            notes="Renewed automatically with the refresh token in your macOS Keychain.",
+            remediation="Nothing to do.",
+        ),
+        TokenLifecycleInfo(
+            layer="Connection to the VM",
             token_type="X-Colab-Runtime-Proxy-Token",
-            lifetime="1 jam (3600 detik)",
+            lifetime="1 hour",
             auto_refresh=True,
-            notes="Auto-refresh via colab_cli v0.8.1 (5m margin) + SSH tunnel watchdog.",
-            remediation="Otomatis; gunakan 'Reconnect Tunnel' jika koneksi jaringan lokal sempat terputus.",
+            notes="Renewed 5 minutes before expiry. The tunnel reconnects by itself.",
+            remediation="Use Reconnect if your network dropped.",
         ),
         TokenLifecycleInfo(
-            layer="Google Drive Mount (dfs_ephemeral)",
+            layer="Google Drive on a VM",
             token_type="Colab -> Drive Credential Propagation",
-            lifetime="Per-VM lifetime (~12–24 jam / ~90 menit idle)",
+            lifetime="As long as the VM lives",
             auto_refresh=True,
-            notes="Persetujuan akun Colab->Drive bertahan jangka panjang sehingga dryrun=true auto-mount tanpa klik, atau modal 1-klik jika perlu re-consent.",
-            remediation="Setujui modal 1-klik Drive Consent di UI dengan akun Google yang sama.",
+            notes="Each new VM is mounted again automatically. Google remembers your approval, so you are only asked again if it is revoked.",
+            remediation="Approve in the dialog when asked, with the same Google account.",
         ),
         TokenLifecycleInfo(
-            layer="Colab VM Session TTL",
+            layer="Colab VM",
             token_type="Runtime Assignment",
-            lifetime="Hingga ~12 jam standard / ~24 jam Pro+, atau ~90 menit idle",
+            lifetime="Up to about 12 hours (24 on Pro+), or about 90 minutes idle",
             auto_refresh=False,
-            notes="VM otomatis dimatikan Colab saat melewati batas TTL atau idle; lindungi CU dengan Auto-Idle Shutdown.",
-            remediation="Simpan model permanen di Google Drive & aktifkan Auto-Idle Shutdown.",
+            notes="Colab deletes the VM and its disk when the limit is reached.",
+            remediation="Keep models on Drive; they load again on the next VM.",
         ),
     ]
 
@@ -154,6 +154,7 @@ class ColabBridge:
         self._drive_mounted_by_endpoint: dict[str, bool] = {}
         self._drive_verified_at: str | None = None
         self._pending_consents: dict[str, _PendingConsentState] = {}
+        self._background: set[asyncio.Task[None]] = set()
         self._last_known_email: str | None = None
         self._mount_tasks: dict[str, asyncio.Task[Any]] = {}
         self._mount_results: dict[str, bool] = {}
@@ -221,27 +222,27 @@ class ColabBridge:
                     key_type = content.split()[0] if content.split() else filename
                     return PermissionCheckItem(
                         id="ssh_key",
-                        label="SSH Key (Ed25519 / ECDSA)",
+                        label="SSH key",
                         status="ok",
-                        summary=f"Siap ({key_type})",
-                        detail=f"Public key ditemukan di {candidate}",
+                        summary=f"Ready ({key_type})",
+                        detail=str(candidate),
                         metadata={"pubkey_path": str(candidate), "key_type": key_type},
                     )
 
         rsa_candidate = ssh_dir / "id_rsa.pub"
-        detail = "Belum ada SSH public key Ed25519 atau ECDSA di ~/.ssh/."
+        detail = "No Ed25519 or ECDSA key in ~/.ssh."
         if rsa_candidate.is_file():
             detail = (
-                "Hanya id_rsa.pub yang ditemukan, tetapi Google Colab menolak ssh-rsa! "
-                "Buat kunci Ed25519 baru untuk tunnel SSH."
+                "Only an RSA key was found, and Colab rejects RSA. "
+                "Create an Ed25519 key; your RSA key is left alone."
             )
         return PermissionCheckItem(
             id="ssh_key",
-            label="SSH Key (Ed25519 / ECDSA)",
+            label="SSH key",
             status="error",
-            summary="Kunci Ed25519/ECDSA belum tersedia",
+            summary="No usable key yet",
             detail=detail,
-            action_label="Generate Ed25519 SSH Key",
+            action_label="Create key",
             action_id="generate_ssh_key",
             metadata={"rsa_detected": rsa_candidate.is_file()},
         )
@@ -270,7 +271,7 @@ class ColabBridge:
                 id="colab_cli",
                 label="google-colab-cli",
                 status="error",
-                summary="Library colab_cli gagal dimuat",
+                summary="Could not be loaded",
                 detail=_COLAB_CLI_IMPORT_ERROR,
             )
         elif binary or cli_version:
@@ -278,8 +279,8 @@ class ColabBridge:
                 id="colab_cli",
                 label="google-colab-cli",
                 status="ok",
-                summary=f"Terpasang (v{cli_version or 'unknown'})",
-                detail=f"Binary: {binary or 'python -m colab_cli.cli'}",
+                summary=f"Version {cli_version or 'unknown'}",
+                detail="Bundled with CollabChat.",
                 metadata={"binary_path": binary, "version": cli_version},
             )
         else:
@@ -287,8 +288,8 @@ class ColabBridge:
                 id="colab_cli",
                 label="google-colab-cli",
                 status="warn",
-                summary="Binary 'colab' tidak ditemukan di PATH",
-                detail="Menggunakan modul in-process colab_cli.",
+                summary="Version unknown",
+                detail="Using the bundled copy.",
                 metadata={"binary_path": None, "version": cli_version},
             )
 
@@ -302,10 +303,10 @@ class ColabBridge:
         if creds is None:
             oauth_item = PermissionCheckItem(
                 id="oauth2",
-                label="Google OAuth2 (Keychain)",
+                label="Google account",
                 status="error",
-                summary="Belum login ke Google Colab",
-                detail=creds_err or "Tidak ada token OAuth2 tersimpan di OS Keychain.",
+                summary="Not signed in",
+                detail=creds_err or "Sign in to use your Colab compute units.",
                 action_label="Sign in with Google",
                 action_id="oauth_login",
                 metadata={"missing_scopes": list(PUBLIC_SCOPES)},
@@ -337,30 +338,30 @@ class ColabBridge:
             expires_in = tokeninfo.get("expires_in")
             is_prod_client = audience.startswith(_PROD_CLIENT_PREFIX)
             client_policy = (
-                "Production Google Cloud SDK client (refresh token aktif jangka panjang / 6 bulan idle)"
+                "Sign-in has no fixed expiry; it lapses after 6 months unused"
                 if is_prod_client
-                else "Custom OAuth client (cek status Publishing vs Testing 7 hari)"
+                else "Custom OAuth client: sign-in lasts only 7 days if its Google Cloud app is in Testing"
             )
 
             if tokeninfo_error and not granted_scopes:
                 oauth_item = PermissionCheckItem(
                     id="oauth2",
-                    label="Google OAuth2 (Keychain)",
+                    label="Google account",
                     status="warn",
-                    summary="Token ada, verifikasi tokeninfo offline",
-                    detail=f"Gagal memanggil tokeninfo: {tokeninfo_error}",
-                    action_label="Re-authenticate",
+                    summary="Signed in, but Google could not be reached to confirm",
+                    detail=str(tokeninfo_error),
+                    action_label="Sign in again",
                     action_id="oauth_login",
                     metadata={"email": email},
                 )
             elif missing_scopes:
                 oauth_item = PermissionCheckItem(
                     id="oauth2",
-                    label="Google OAuth2 (Keychain)",
+                    label="Google account",
                     status="warn",
-                    summary=f"Login sebagai {email or 'Google User'} (scope kurang {len(missing_scopes)})",
-                    detail=f"Scope belum lengkap: {', '.join(missing_scopes)}. {client_policy}.",
-                    action_label="Re-authorize Scopes",
+                    summary=f"{email or 'Signed in'}: {len(missing_scopes)} permission(s) missing",
+                    detail=f"Missing: {', '.join(missing_scopes)}. {client_policy}.",
+                    action_label="Sign in again",
                     action_id="oauth_login",
                     metadata={
                         "email": email,
@@ -374,10 +375,10 @@ class ColabBridge:
             else:
                 oauth_item = PermissionCheckItem(
                     id="oauth2",
-                    label="Google OAuth2 (Keychain)",
+                    label="Google account",
                     status="ok",
-                    summary=f"Terhubung sebagai {email or 'Google User'}",
-                    detail=f"{client_policy}. Access token berlaku {expires_in or '?'}s.",
+                    summary=f"{email or 'Signed in'}",
+                    detail=f"{client_policy}.",
                     metadata={
                         "email": email,
                         "audience": audience,
@@ -393,10 +394,10 @@ class ColabBridge:
         if creds is None or _COLAB_CLI_IMPORT_ERROR is not None:
             cu_item = PermissionCheckItem(
                 id="compute_units",
-                label="Colab Compute Units",
+                label="Compute units",
                 status="error" if creds is None else "warn",
-                summary="Tidak dapat mengecek saldo Compute Units",
-                detail="Login Google OAuth2 terlebih dahulu untuk melihat saldo CU.",
+                summary="Unknown",
+                detail="Sign in to see your balance.",
             )
         else:
             try:
@@ -407,10 +408,14 @@ class ColabBridge:
                 cu_status = "ok" if bal > 5.0 else "warn"
                 cu_item = PermissionCheckItem(
                     id="compute_units",
-                    label="Colab Compute Units",
+                    label="Compute units",
                     status=cu_status,
-                    summary=f"{bal:.2f} CU tersedia ({active_n} VM aktif)",
-                    detail=f"Laju pemakaian saat ini: {rate:.2f} CU/jam.",
+                    summary=f"{bal:.1f} units left",
+                    detail=(
+                        f"{active_n} VM(s) running, using {rate:.2f} units per hour."
+                        if active_n
+                        else "No VM is running, so none are being used."
+                    ),
                     metadata={
                         "balance": bal,
                         "rate_hourly": rate,
@@ -420,9 +425,9 @@ class ColabBridge:
             except Exception as exc:
                 cu_item = PermissionCheckItem(
                     id="compute_units",
-                    label="Colab Compute Units",
+                    label="Compute units",
                     status="warn",
-                    summary="Gagal membaca info Compute Units",
+                    summary="Could not read your balance",
                     detail=str(exc),
                 )
 
@@ -431,43 +436,37 @@ class ColabBridge:
         if creds is None:
             drive_item = PermissionCheckItem(
                 id="drive_access",
-                label="Google Drive Mount (dfs_ephemeral)",
+                label="Google Drive",
                 status="error",
-                summary="Menunggu login OAuth2",
-                detail="Login dibutuhkan sebelum mount Google Drive ke VM Colab.",
+                summary="Waiting for sign-in",
+                detail="Sign in first.",
             )
         elif not drive_scope_ok and granted_scopes:
             drive_item = PermissionCheckItem(
                 id="drive_access",
-                label="Google Drive Mount (dfs_ephemeral)",
+                label="Google Drive",
                 status="error",
-                summary="Scope drive.file belum disetujui",
-                detail="Lakukan sign-in ulang dan setujui akses Google Drive.",
-                action_label="Re-authorize Drive Scope",
+                summary="Drive permission missing",
+                detail="Sign in again and allow Google Drive.",
+                action_label="Sign in again",
                 action_id="oauth_login",
             )
         elif any_mounted:
             drive_item = PermissionCheckItem(
                 id="drive_access",
-                label="Google Drive Mount (dfs_ephemeral)",
+                label="Google Drive",
                 status="ok",
-                summary="Google Drive ter-mount di sesi aktif",
-                detail=(
-                    f"Terverifikasi pada {self._drive_verified_at or checked_at}. "
-                    "Propagasi kredensial menggunakan dfs_ephemeral zero-click (dryrun=true)."
-                ),
+                summary="Connected to a running VM",
+                detail="Models are saved in your own Drive.",
                 metadata={"mounted": True, "last_verified_at": self._drive_verified_at},
             )
         else:
             drive_item = PermissionCheckItem(
                 id="drive_access",
-                label="Google Drive Mount (dfs_ephemeral)",
-                status="warn",
-                summary="Siap di-mount (belum ada sesi dengan Drive aktif)",
-                detail=(
-                    "Saat VM dibuat/dimuat, CollabChat memanggil dfs_ephemeral dryrun=true "
-                    "(otomatis tanpa klik jika pernah disetujui, atau modal 1-klik UI consent jika perlu)."
-                ),
+                label="Google Drive",
+                status="info",
+                summary="Connects when a VM starts",
+                detail="Automatic once approved. If Google wants your approval, a dialog appears here.",
                 metadata={"mounted": False, "last_verified_at": self._drive_verified_at},
             )
 
@@ -810,6 +809,7 @@ class ColabBridge:
                 machine_shape=shape.name,
             )
             colab_state.store.add(s)
+            self._drive_mounted_by_endpoint[endpoint] = False
             colab_state._sessions = None
             colab_state.history.log_event(
                 session_name,
@@ -831,12 +831,71 @@ class ColabBridge:
         )
         return self._to_session_info(created)
 
-    async def stop_session(self, name: str) -> bool:
-        """Terminate a Colab VM session by local name or server endpoint."""
+    async def allocate_session(
+        self, name: str | None = None, gpu: GpuTier = "L4", high_mem: bool = False
+    ) -> ColabSessionInfo:
+        """Create a VM; one that arrives after the caller was cancelled is stopped right away."""
+        task = asyncio.create_task(self.create_session(name=name, gpu=gpu, high_mem=high_mem))
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cleanup = asyncio.create_task(self._stop_when_created(task))
+            self._background.add(cleanup)
+            cleanup.add_done_callback(self._background.discard)
+            raise
+
+    async def wait_background(self) -> None:
+        """Wait until VMs that arrived too late have been stopped."""
+        await asyncio.gather(*self._background, return_exceptions=True)
+
+    async def _stop_when_created(self, task: asyncio.Task[ColabSessionInfo]) -> None:
+        try:
+            created = await task
+            await self.stop_session(created.name)
+        except Exception as exc:
+            event_bus.add_log("error", "colab", f"Cleanup after a cancelled start failed: {exc}")
+
+    async def flush_drive(self, session_name: str, timeout_sec: float = 900.0) -> bool:
+        """Upload everything DriveFS still holds on the VM disk, then unmount Drive.
+
+        Files written to the mount are only on the VM until DriveFS has uploaded them, so
+        deleting the VM earlier would lose them. Returns True when nothing is left to upload.
+        """
+        code = (
+            "import os\n"
+            f"p = {settings.drive_mount_path!r}\n"
+            "if os.path.ismount(p):\n"
+            "    from google.colab import drive\n"
+            f"    drive.flush_and_unmount(timeout_ms={int(timeout_sec * 1000)})\n"
+            "print('FLUSHED' if not os.path.ismount(p) else 'STILL_MOUNTED')\n"
+        )
+        try:
+            stdout, stderr, ok = await self.execute_code(
+                session_name, code, timeout=timeout_sec + 30.0
+            )
+        except Exception as exc:
+            stdout, stderr, ok = "", str(exc), False
+        flushed = ok and "FLUSHED" in stdout.split()
+        s = colab_state.store.get(session_name)
+        if flushed and s is not None:
+            self._drive_mounted_by_endpoint.pop(s.endpoint, None)
+        elif not flushed:
+            event_bus.add_log(
+                "warn", "drive", f"Drive upload on '{session_name}' not confirmed: {stderr[-300:]}"
+            )
+        return flushed
+
+    async def stop_session(self, name: str, flush_timeout_sec: float = 120.0) -> bool:
+        """Terminate a Colab VM by local name or endpoint, uploading pending Drive writes first."""
         self._ensure_cli_available()
         creds, err = await asyncio.to_thread(self._load_credentials_non_interactive)
         if creds is None:
             raise ColabBridgeError(err or "Google OAuth2 sign-in required.")
+
+        session = colab_state.store.get(name)
+        if session is not None and self._drive_mounted_by_endpoint.get(session.endpoint, True):
+            # Unknown after an app restart, hence the default: the VM itself checks the mount.
+            await self.flush_drive(name, timeout_sec=flush_timeout_sec)
 
         def _stop() -> bool:
             client = Client(
@@ -888,21 +947,25 @@ class ColabBridge:
         return stopped
 
     async def stop_all_sessions(self) -> int:
-        """Stop every active Colab session."""
+        """Stop every active Colab session; one failure does not leave the others running."""
         resp = await self.list_sessions()
-        count = 0
-        for item in resp.sessions:
-            target = item.endpoint if item.is_orphan else item.name
-            if await self.stop_session(target):
-                count += 1
-        return count
+        targets = [s.endpoint if s.is_orphan else s.name for s in resp.sessions]
+        results = await asyncio.gather(
+            *(self.stop_session(target) for target in targets), return_exceptions=True
+        )
+        failed = [
+            f"{t}: {r}" for t, r in zip(targets, results, strict=True) if isinstance(r, Exception)
+        ]
+        if failed:
+            raise ColabBridgeError("Could not stop " + "; ".join(failed))
+        return sum(1 for r in results if r)
 
     async def refresh_session_token(self, name: str) -> ColabSessionInfo | None:
-        """Refresh a session's runtime-proxy token from Colab backend."""
+        """Refresh a session's runtime-proxy token; None means the VM no longer exists."""
         self._ensure_cli_available()
-        creds, _ = await asyncio.to_thread(self._load_credentials_non_interactive)
+        creds, err = await asyncio.to_thread(self._load_credentials_non_interactive)
         if creds is None:
-            return None
+            raise ColabBridgeError(err or "Google sign-in required.")
 
         def _refresh() -> SessionState | None:
             colab_state._client = Client(
@@ -1054,6 +1117,8 @@ class ColabBridge:
                 history=colab_state.history,
                 kernel_id=s.kernel_id,
                 session_id=s.session_id,
+                on_kernel_started=lambda kid: setattr(s, "kernel_id", kid),
+                on_session_started=lambda sid: setattr(s, "session_id", sid),
             )
 
             def drivefs_hook(deserialize_msg: dict[str, Any], wsclient: Any) -> bool:
@@ -1188,6 +1253,7 @@ class ColabBridge:
                     stdin_hook=lambda _prompt: "",
                     timeout=float(timeout_sec),
                 )
+                colab_state.store.add(s)
                 combined_text = "".join(o.get("text", "") for o in outputs)
                 errors = [o for o in outputs if o.get("output_type") == "error"]
                 if errors or "MOUNT_MISSING" in combined_text:
@@ -1267,6 +1333,12 @@ class ColabBridge:
         pending.prompt.message = "Cancelled by user."
         pending.event.set()
         return pending.prompt
+
+    async def cancel_session_consents(self, session_name: str) -> None:
+        """Dismiss consent prompts of a session whose load or download was cancelled."""
+        for request_id, pending in list(self._pending_consents.items()):
+            if pending.prompt.session_name == session_name:
+                await self.cancel_drive_consent(request_id)
 
     async def wait_for_mount_completion(
         self, session_name: str, timeout_sec: float = 300.0

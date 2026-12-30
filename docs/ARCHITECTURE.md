@@ -10,8 +10,8 @@ flowchart LR
     Ext["External Clients\n(Cursor, Cline, Python SDK)"] <--> OAI["OpenAI Proxy Server\n127.0.0.1:1234/v1"]
     OAI <--> API
     API <--> CLI["colab_cli v0.8.1\n(Auth, CCU, Sessions, DriveFS Hook)"]
-    API <--> SSH["OpenSSH -L 18080:127.0.0.1:8080\n(ProxyCommand: colab ssh --proxy-mode)"]
-    SSH <--> ENG["Colab GPU VM (T4/L4/A100/H100)\nllama-server OR vLLM :8080"]
+    API <--> SSH["OpenSSH -L 18080:127.0.0.1:28080\n(ProxyCommand: colab ssh --proxy-mode)"]
+    SSH <--> ENG["Colab GPU VM (T4/L4/A100/H100)\nllama-server OR vLLM :28080"]
     ENG <--> NVME["VM NVMe Staging\n/content/models"]
     NVME <--> DRV["Google Drive FUSE\n/content/drive/MyDrive/CollabChat/models"]
 ```
@@ -32,11 +32,20 @@ Audited directly from `colab_cli/auth.py`, `colab_cli/common.py`, `colab_cli/com
 
 - **`llama.cpp` (`llama-server`)**:
   - Default engine for GGUF & **Unsloth Dynamic 2.0 GGUF** models.
-  - Auto-caches CUDA binary bundle in `MyDrive/CollabChat/bin/llama-cpp/` after first setup so subsequent sessions start in seconds.
+  - Picks the newest official CUDA build that is not newer than the VM's driver (minor version included) and keeps it in `MyDrive/CollabChat/bin/llama-cpp/` for 14 days.
+  - Sends one warm-up request before reporting "Ready": on a T4 the driver compiles the kernels on first use, which takes over a minute.
   - Supports `--ctx-size`, `--n-gpu-layers`, `--flash-attn`, `--cache-type-k/v`, `--mmproj` vision adapters, `--jinja`, and `--reasoning-format deepseek`.
 - **`vLLM`**:
   - Optional high-throughput engine for safetensors, FP8, and AWQ models on L4, A100, and H100.
 - **Hybrid Smart Storage**:
   - **Permanent library**: `MyDrive/CollabChat/models/` on Google Drive + local SQLite metadata cache (`drive_models`) so the model catalog stays browsable even when all Colab VMs are stopped.
-  - **Cheap CPU VM Downloader**: Downloads Hugging Face weights directly into Drive using `HF_HUB_ENABLE_HF_TRANSFER=1` on a low-cost CPU runtime (~0.07–0.26 CU/hr instead of burning A100 CU), with optional automatic VM shutdown on completion.
+  - **Cheap CPU VM Downloader**: Downloads Hugging Face weights directly into Drive on a low-cost CPU runtime (~0.07–0.26 CU/hr instead of burning A100 CU), and stops that VM after Drive has confirmed the upload.
   - **Stage-to-NVMe vs Direct-Drive**: Toggle between fast-copying model weights to local VM NVMe (`/content/models`) for optimal load/inference speed or streaming directly from Google Drive FUSE.
+
+## 4. macOS App
+
+- `scripts/build-mac.sh` copies a standalone Python 3.13, installs the locked runtime dependencies, compiles them, and packs everything into `CollabChat.app`. The signature is ad-hoc.
+- The UI is served from `app://collabchat` with a strict Content-Security-Policy. The sidecar rejects requests from any other web origin.
+- `electron/backend.cjs` starts the sidecar on a free port and waits for its health check. The sidecar ends by itself when the app is gone.
+- Quitting asks what to do while a VM is running, because an unwatched VM keeps using compute units.
+- App data is in `~/.collabchat` (readable only by the user); logs are in `~/Library/Logs/CollabChat`.

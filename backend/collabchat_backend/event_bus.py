@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from collections.abc import AsyncIterator
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Any, Literal
 
@@ -87,16 +88,15 @@ class EventBus:
         self._logs.clear()
         return count
 
-    async def subscribe(self, queue_size: int = 256) -> AsyncIterator[dict[str, Any]]:
-        """Yield published event dicts for a single SSE subscriber."""
+    @contextmanager
+    def subscription(self, queue_size: int = 256) -> Iterator[asyncio.Queue[dict[str, Any]]]:
+        """Register a queue that receives every published event while the context is open."""
         if self._loop is None:
             self._loop = asyncio.get_running_loop()
         queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=queue_size)
         self._subscribers.add(queue)
         try:
-            while True:
-                item = await queue.get()
-                yield item
+            yield queue
         finally:
             self._subscribers.discard(queue)
 

@@ -153,6 +153,12 @@ async def _record_api_log(
     event_bus.publish("api_request_log", entry.model_dump())
 
 
+def _bad_gateway_body(exc: Exception) -> bytes:
+    return json.dumps(
+        {"error": {"message": f"Upstream error: {exc}", "type": "bad_gateway"}}
+    ).encode()
+
+
 def create_openai_router() -> APIRouter:
     """Create FastAPI APIRouter exposing /v1/models, chat/completions, completions, embeddings."""
     router = APIRouter(prefix="/v1", tags=["openai-proxy"])
@@ -298,23 +304,44 @@ def create_openai_router() -> APIRouter:
                     content={"error": {"message": f"Upstream error: {exc}", "type": "bad_gateway"}},
                 )
 
-        # Streaming SSE passthrough
+        # Opened before replying so that an engine error keeps its HTTP status.
+        client = httpx.AsyncClient(timeout=httpx.Timeout(None, connect=10.0))
+        try:
+            upstream_resp = await client.send(
+                client.build_request(
+                    "POST", upstream_url, content=raw_body, headers=forward_headers
+                ),
+                stream=True,
+            )
+            error_body = await upstream_resp.aread() if upstream_resp.status_code >= 400 else None
+        except httpx.HTTPError as exc:
+            await client.aclose()
+            upstream_resp, error_body = None, _bad_gateway_body(exc)
+        if upstream_resp is None or error_body is not None:
+            await client.aclose()
+            status = upstream_resp.status_code if upstream_resp is not None else 502
+            await _record_api_log(
+                method="POST",
+                path=f"/v1{subpath}",
+                model=model_name,
+                status_code=status,
+                duration_ms=(time.perf_counter() - start) * 1000.0,
+                stream=True,
+                client_ip=client_ip,
+                error=(error_body or b"")[:400].decode("utf-8", "replace"),
+            )
+            return Response(content=error_body, status_code=status, media_type="application/json")
+
         async def _stream_generator() -> AsyncIterator[bytes]:
             first_token_time: float | None = None
             chunk_tokens = 0
             prompt_toks: int | None = None
             comp_toks: int | None = None
-            status_code = 200
+            status_code = upstream_resp.status_code
             err_msg: str | None = None
 
             try:
-                async with (
-                    httpx.AsyncClient(timeout=None) as client,
-                    client.stream(
-                        "POST", upstream_url, content=raw_body, headers=forward_headers
-                    ) as upstream_resp,
-                ):
-                    status_code = upstream_resp.status_code
+                async with client, contextlib.aclosing(upstream_resp):
                     async for line in upstream_resp.aiter_lines():
                         if not line:
                             yield b"\n"
@@ -346,8 +373,7 @@ def create_openai_router() -> APIRouter:
             except Exception as exc:
                 err_msg = str(exc)
                 status_code = 502
-                err_payload = json.dumps({"error": {"message": err_msg, "type": "bad_gateway"}})
-                yield f"data: {err_payload}\n\n".encode()
+                yield b"data: " + _bad_gateway_body(exc) + b"\n\n"
             finally:
                 total_ms = (time.perf_counter() - start) * 1000.0
                 final_comp = comp_toks if comp_toks is not None else (chunk_tokens or None)
@@ -395,7 +421,7 @@ class StandaloneOpenAIServer:
     def __init__(self) -> None:
         self.host: str = "127.0.0.1"
         self.port: int = settings.openai_default_port
-        self.cors_enabled: bool = True
+        self.cors_enabled: bool = False
         self._server: uvicorn.Server | None = None
         self._task: asyncio.Task[None] | None = None
 
@@ -432,7 +458,7 @@ class StandaloneOpenAIServer:
         self,
         host: str = "127.0.0.1",
         port: int = settings.openai_default_port,
-        cors_enabled: bool = True,
+        cors_enabled: bool = False,
     ) -> OpenAIServerStatus:
         if (
             self.is_running
@@ -466,7 +492,8 @@ class StandaloneOpenAIServer:
             sub_app,
             host=host,
             port=port,
-            log_level="warning",
+            # The logging setup is process-wide, so it stays with the main server.
+            log_config=None,
             access_log=False,
         )
         server = uvicorn.Server(config)

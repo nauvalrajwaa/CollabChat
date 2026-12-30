@@ -14,9 +14,12 @@ class Settings(BaseSettings):
 
     host: str = "127.0.0.1"
     port: int = 8765
+    # Set by the desktop app, so that this process ends when the app is gone.
+    parent_pid: int | None = None
     openai_default_port: int = 1234
     tunnel_local_port: int = 18080
-    remote_engine_port: int = 8080
+    # Not 8080: Colab itself listens there on every VM.
+    remote_engine_port: int = 28080
     data_dir: Path = Path.home() / ".collabchat"
     drive_mount_path: str = "/content/drive"
     drive_models_subpath: str = "MyDrive/CollabChat/models"

@@ -57,8 +57,14 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   if (!res.ok) {
     let detail = `${res.status} ${res.statusText}`;
     try {
-      const body = (await res.json()) as { detail?: string; message?: string };
-      detail = body.detail || body.message || detail;
+      const body = (await res.json()) as {
+        detail?: string | { msg: string }[];
+        message?: string;
+      };
+      // FastAPI reports validation errors as a list.
+      detail = Array.isArray(body.detail)
+        ? body.detail.map((d) => d.msg).join("; ")
+        : body.detail || body.message || detail;
     } catch {
       const text = await res.text().catch(() => "");
       if (text) detail = text;
@@ -96,6 +102,7 @@ export function connectEventStream(
     "engine_log",
     "drive_consent_required",
     "drive_consent_resolved",
+    "drive_consent_updated",
     "drive_models_updated",
     "download_progress",
     "usage_updated",
@@ -332,34 +339,19 @@ export function clearEngineLogs(): Promise<{ ok: boolean }> {
   });
 }
 
-export function updateIdlePolicy(
-  idle_timeout_min: number,
-  stop_vm_on_idle: boolean
-): Promise<EngineStatus> {
-  return requestJson<EngineStatus>("/api/engine/idle-policy", {
-    method: "PUT",
-    body: JSON.stringify({ idle_timeout_min, stop_vm_on_idle }),
-  });
-}
-
 // ---------- Hugging Face & Unsloth Hub ----------
 
-export async function getCuratedHubModels(): Promise<HubModelSummary[]> {
-  const res = await requestJson<
-    HubModelSummary[] | { models: HubModelSummary[] }
-  >("/api/hub/curated");
-  return Array.isArray(res) ? res : res.models;
-}
+export type HubFilter = "all" | "unsloth" | "vision" | "vllm";
 
-export async function searchHubModels(
+export function searchHubModels(
   query: string,
-  limit = 24
+  filter: HubFilter,
+  signal?: AbortSignal
 ): Promise<HubModelSummary[]> {
-  const qs = new URLSearchParams({ q: query, limit: String(limit) });
-  const res = await requestJson<
-    HubModelSummary[] | { models: HubModelSummary[] }
-  >(`/api/hub/search?${qs.toString()}`);
-  return Array.isArray(res) ? res : res.models;
+  const qs = new URLSearchParams({ q: query, filter_tag: filter, limit: "40" });
+  return requestJson<HubModelSummary[]>(`/api/hub/search?${qs.toString()}`, {
+    signal,
+  });
 }
 
 export function getHubRepoDetail(repoId: string): Promise<HubRepoDetail> {
@@ -376,15 +368,12 @@ export function getDriveModels(): Promise<DriveModelsResponse> {
   return requestJson<DriveModelsResponse>("/api/drive/models");
 }
 
-export function syncDriveModels(
-  sessionName?: string | null
-): Promise<DriveModelsResponse> {
-  const qs = sessionName
-    ? `?session_name=${encodeURIComponent(sessionName)}`
-    : "";
-  return requestJson<DriveModelsResponse>(`/api/drive/sync${qs}`, {
-    method: "POST",
-  });
+/** `allowTempVm` starts a CPU VM for the job when none is running, then stops it. */
+export function syncDriveModels(allowTempVm: boolean): Promise<DriveModelsResponse> {
+  return requestJson<DriveModelsResponse>(
+    `/api/drive/sync?allow_temp_vm=${allowTempVm}`,
+    { method: "POST" }
+  );
 }
 
 export function downloadToDrive(
@@ -411,11 +400,13 @@ export function cancelDriveDownload(jobId: string): Promise<DownloadJob> {
 }
 
 export function deleteDriveModel(
-  modelId: string
-): Promise<{ ok: boolean; message?: string }> {
-  return requestJson(`/api/drive/models/${encodeURIComponent(modelId)}`, {
-    method: "DELETE",
-  });
+  modelId: string,
+  allowTempVm: boolean
+): Promise<{ ok: boolean }> {
+  return requestJson(
+    `/api/drive/models/${encodeURIComponent(modelId)}?allow_temp_vm=${allowTempVm}`,
+    { method: "DELETE" }
+  );
 }
 
 // ---------- Chats & Streaming ----------

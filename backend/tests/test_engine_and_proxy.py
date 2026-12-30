@@ -9,10 +9,10 @@ import pytest
 
 from collabchat_backend.db import db
 from collabchat_backend.engine_manager import (
-    build_llama_bootstrap_script,
     build_llama_server_command,
     build_vllm_server_command,
     engine_manager,
+    explain_engine_log,
 )
 from collabchat_backend.hf_hub import aggregate_gguf_files
 from collabchat_backend.main import app
@@ -42,14 +42,6 @@ def test_build_llama_server_command_flags() -> None:
     assert cmd[-2:] == ["--threads", "8"]
 
 
-def test_build_llama_bootstrap_script_checks_drive_cache_and_cuda_fallback() -> None:
-    script = build_llama_bootstrap_script("/content/drive/MyDrive/CollabChat/bin/llama-cpp")
-    assert "DRIVE_BIN_DIR=/content/drive/MyDrive/CollabChat/bin/llama-cpp" in script
-    assert "ggml-org/llama.cpp/releases/latest" in script
-    assert "-DGGML_CUDA=ON" in script
-    assert 'CMAKE_CUDA_ARCHITECTURES="75;80;89;90"' in script
-
-
 def test_aggregate_split_gguf_shards_computes_total_size() -> None:
     gguf_files, mmproj_files, st_bytes = aggregate_gguf_files(
         {
@@ -57,6 +49,9 @@ def test_aggregate_split_gguf_shards_computes_total_size() -> None:
             "Llama-3.3-70B-Q4_K_M-00002-of-00003.gguf": 15_000_000_000,
             "Llama-3.3-70B-Q4_K_M-00003-of-00003.gguf": 12_000_000_000,
             "mmproj-F16.gguf": 900_000_000,
+            "MTP/dflash-Llama-3.3-70B-Q4_K_M.gguf": 240_000_000,
+            "mtp-Llama-3.3-70B.gguf": 500_000_000,
+            "imatrix_unsloth.gguf": 5_000_000,
             "model-00001.safetensors": 4_000_000_000,
         }
     )
@@ -187,3 +182,14 @@ async def test_fastapi_endpoints_and_openai_proxy(
         # Reset engine status cleanly
         engine_manager.status.state = "idle"
         engine_manager.status.tunnel_connected = False
+
+
+def test_engine_error_names_the_cause_without_the_backtrace() -> None:
+    log = """0.01.155.119 I cmn          init: llama threadpool init, n_threads = 1
+0.01.204.696 E CUDA error: the provided PTX was compiled with an unsupported toolchain.
+/content/bin/llama-cpp/libggml-base.so.1(ggml_abort+0x15b)[0x7cb4b05e83fb]
+/lib/x86_64-linux-gnu/libc.so.6(__libc_start_main+0x8b)[0x7cb4b155a28b]
+"""
+    expected = "CUDA error: the provided PTX was compiled with an unsupported toolchain."
+    assert explain_engine_log(log) == expected
+    assert explain_engine_log("starting\nKilled\n") == "starting\nKilled"

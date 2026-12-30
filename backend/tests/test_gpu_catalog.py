@@ -39,7 +39,7 @@ def test_estimate_vram_fit_tiers() -> None:
 
 def test_build_fit_matrix_contains_primary_gpus() -> None:
     matrix = build_fit_matrix(9.3)
-    assert set(matrix.keys()) == {"T4", "L4", "A100", "H100"}
+    assert set(matrix.keys()) == {"T4", "L4", "G4", "A100", "H100"}
     assert matrix["L4"].fit == "full_gpu"
     assert matrix["A100"].fit == "full_gpu"
 

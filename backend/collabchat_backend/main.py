@@ -6,16 +6,20 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
+import signal
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
+import anyio
 import httpx
 import uvicorn
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from collabchat_backend import __version__
 from collabchat_backend.colab_bridge import ColabBridgeError, colab_bridge
@@ -73,6 +77,20 @@ from collabchat_backend.schemas import (
 
 logger = logging.getLogger(__name__)
 
+_SSE_KEEPALIVE_SEC = 20.0
+# The packaged app, then the Vite dev server.
+_UI_ORIGINS = ("app://collabchat", "http://127.0.0.1:5173", "http://localhost:5173")
+
+
+async def _exit_with_parent(parent_pid: int | None, poll_sec: float = 2.0) -> None:
+    """Shut down once the desktop app has died without stopping this process."""
+    if parent_pid is None:
+        return
+    while os.getppid() == parent_pid:
+        await asyncio.sleep(poll_sec)
+    logger.warning("The desktop app is gone; shutting down.")
+    os.kill(os.getpid(), signal.SIGTERM)
+
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -84,14 +102,20 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     app_cfg = await db.get_settings()
     if app_cfg.openai_auto_start and openai_server.is_port_free("127.0.0.1", app_cfg.openai_port):
         with contextlib.suppress(Exception):
-            await openai_server.start(host="127.0.0.1", port=app_cfg.openai_port, cors_enabled=True)
+            await openai_server.start(host="127.0.0.1", port=app_cfg.openai_port)
 
+    parent_watch = asyncio.create_task(_exit_with_parent(settings.parent_pid))
     try:
         yield
     finally:
+        parent_watch.cancel()
         await openai_server.stop()
         await engine_manager.stop_watchdog()
+        # A half-finished load or download would leave a VM that nothing watches any more.
+        await drive_models.cancel_all()
+        await engine_manager.cancel_load()
         await engine_manager.tunnel.stop()
+        await colab_bridge.wait_background()
 
 
 app = FastAPI(
@@ -102,16 +126,29 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://127.0.0.1:5173",
-        "http://localhost:5173",
-        "null",
-    ],
-    allow_origin_regex=r"^https?://(127\.0\.0\.1|localhost)(:\d+)?$",
-    allow_credentials=True,
+    allow_origins=list(_UI_ORIGINS),
     allow_methods=["*"],
     allow_headers=["*"],
 )
+# Rejects DNS-rebinding requests, which reach us with a foreign Host header.
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"])
+
+
+@app.middleware("http")
+async def _reject_foreign_origins(
+    request: Request, call_next: Callable[[Request], Awaitable[Response]]
+) -> Response:
+    """Stop websites from triggering side effects here: CORS only hides the response from them."""
+    origin = request.headers.get("origin")
+    if origin is not None and origin not in _UI_ORIGINS:
+        return JSONResponse({"detail": "Origin not allowed."}, status_code=403)
+    return await call_next(request)
+
+
+@app.exception_handler(ColabBridgeError)
+async def _colab_error(_request: Request, exc: ColabBridgeError) -> JSONResponse:
+    return JSONResponse({"detail": str(exc)}, status_code=400)
+
 
 app.include_router(create_openai_router())
 
@@ -141,19 +178,15 @@ async def health() -> HealthResponse:
 @app.get("/api/events")
 async def sse_events() -> StreamingResponse:
     async def _gen() -> AsyncIterator[str]:
-        yield _sse_format("engine_status", engine_manager.status.model_dump())
-        sub = event_bus.subscribe()
-        try:
+        with event_bus.subscription() as queue:
+            yield _sse_format("engine_status", engine_manager.status.model_dump())
             while True:
                 try:
-                    item = await asyncio.wait_for(sub.__anext__(), timeout=20.0)
-                    yield _sse_format(item["event"], item["data"])
+                    item = await asyncio.wait_for(queue.get(), timeout=_SSE_KEEPALIVE_SEC)
                 except TimeoutError:
                     yield ": keepalive\n\n"
-        except asyncio.CancelledError:
-            return
-        finally:
-            await sub.aclose()
+                else:
+                    yield _sse_format(item["event"], item["data"])
 
     return StreamingResponse(_gen(), media_type="text/event-stream")
 
@@ -227,6 +260,7 @@ async def colab_create_session(req: CreateSessionRequest) -> ColabSessionInfo:
         created = await colab_bridge.create_session(
             name=req.name, gpu=req.gpu, high_mem=req.high_mem
         )
+        engine_manager.touch_activity()
         if req.auto_mount_drive:
             mount_res = await colab_bridge.mount_drive(created.name, path=settings.drive_mount_path)
             created.drive_mounted = mount_res.status == "mounted"
@@ -239,10 +273,11 @@ async def colab_create_session(req: CreateSessionRequest) -> ColabSessionInfo:
 
 @app.delete("/api/colab/sessions/{name}")
 async def colab_stop_session(name: str) -> dict[str, Any]:
-    try:
+    if name == engine_manager.status.session_name:
+        await engine_manager.unload_model(stop_vm=True)
+        stopped = True
+    else:
         stopped = await colab_bridge.stop_session(name)
-    except ColabBridgeError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not stopped:
         raise HTTPException(status_code=404, detail=f"Session '{name}' not found.")
     listed = await colab_bridge.list_sessions()
@@ -252,13 +287,13 @@ async def colab_stop_session(name: str) -> dict[str, Any]:
 
 @app.post("/api/colab/sessions/stop-all")
 async def colab_stop_all_sessions() -> dict[str, Any]:
-    try:
-        count = await colab_bridge.stop_all_sessions()
-        listed = await colab_bridge.list_sessions()
-        event_bus.publish("sessions_updated", listed.model_dump())
-        return {"ok": True, "stopped_count": count}
-    except ColabBridgeError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    # Ends loads and downloads first, or they would keep using (or re-create) a VM.
+    await drive_models.cancel_all()
+    await engine_manager.unload_model(stop_vm=False)
+    count = await colab_bridge.stop_all_sessions()
+    listed = await colab_bridge.list_sessions()
+    event_bus.publish("sessions_updated", listed.model_dump())
+    return {"ok": True, "stopped_count": count}
 
 
 @app.get("/api/colab/sessions/{name}/url")
@@ -389,11 +424,11 @@ async def drive_list_models() -> DriveModelsResponse:
 
 
 @app.post("/api/drive/sync", response_model=DriveModelsResponse)
-async def drive_sync(session_name: str | None = Query(default=None)) -> DriveModelsResponse:
-    try:
-        return await drive_models.sync_from_drive(session_name=session_name)
-    except ColabBridgeError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+async def drive_sync(
+    session_name: str | None = Query(default=None),
+    allow_temp_vm: bool = Query(default=False),
+) -> DriveModelsResponse:
+    return await drive_models.sync_from_drive(session_name, allow_temp_vm=allow_temp_vm)
 
 
 @app.post("/api/drive/download", response_model=DownloadJob)
@@ -416,12 +451,13 @@ async def drive_download_cancel(job_id: str) -> DownloadJob:
 
 @app.delete("/api/drive/models/{model_id}")
 async def drive_delete_model(
-    model_id: str, delete_from_drive: bool = Query(default=True)
+    model_id: str,
+    delete_from_drive: bool = Query(default=True),
+    allow_temp_vm: bool = Query(default=False),
 ) -> dict[str, Any]:
-    try:
-        ok = await drive_models.delete_model(model_id, delete_from_drive=delete_from_drive)
-    except ColabBridgeError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    ok = await drive_models.delete_model(
+        model_id, delete_from_drive=delete_from_drive, allow_temp_vm=allow_temp_vm
+    )
     if not ok:
         raise HTTPException(status_code=404, detail=f"Drive model '{model_id}' not found.")
     return {"ok": True, "id": model_id}
@@ -649,12 +685,14 @@ async def chats_stream_message(chat_id: str, req: StreamMessageRequest) -> Strea
         except asyncio.CancelledError:
             partial = "".join(content_acc)
             if partial or reasoning_acc:
-                await db.add_message(
-                    chat_id,
-                    "assistant",
-                    partial,
-                    reasoning="".join(reasoning_acc) or None,
-                )
+                # The surrounding scope is already cancelled, so an unshielded await would not run.
+                with anyio.CancelScope(shield=True):
+                    await db.add_message(
+                        chat_id,
+                        "assistant",
+                        partial,
+                        reasoning="".join(reasoning_acc) or None,
+                    )
             raise
         except Exception as exc:
             logger.exception("Chat stream error")

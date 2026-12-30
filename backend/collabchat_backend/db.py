@@ -45,7 +45,7 @@ class Database:
 
     @asynccontextmanager
     async def _connect(self) -> AsyncIterator[aiosqlite.Connection]:
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         conn = await aiosqlite.connect(self.db_path)
         conn.row_factory = aiosqlite.Row
         await conn.execute("PRAGMA foreign_keys = ON;")
@@ -113,7 +113,8 @@ class Database:
                     message TEXT NOT NULL DEFAULT '',
                     error TEXT,
                     created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    mmproj_filename TEXT
                 );
 
                 CREATE TABLE IF NOT EXISTS api_logs (
@@ -141,7 +142,23 @@ class Database:
                 );
                 """
             )
+            # Nothing is downloading at startup, so such rows are left over from an earlier run.
+            # Databases from before this column existed.
+            columns = await conn.execute_fetchall("PRAGMA table_info(download_jobs)")
+            if "mmproj_filename" not in {row[1] for row in columns}:
+                await conn.execute("ALTER TABLE download_jobs ADD COLUMN mmproj_filename TEXT")
+            await conn.execute(
+                """
+                UPDATE download_jobs
+                SET status = 'failed', message = 'Interrupted',
+                    error = 'CollabChat closed during this download. Start it again to resume.'
+                WHERE status NOT IN ('completed', 'failed', 'cancelled')
+                """
+            )
             await conn.commit()
+        # Holds chats and, if set, the Hugging Face token.
+        self.db_path.parent.chmod(0o700)
+        self.db_path.chmod(0o600)
 
     # ------------------------------------------------------------------
     # Conversations & Messages
@@ -450,6 +467,7 @@ class Database:
             id=row["id"],
             repo_id=row["repo_id"],
             filename=row["filename"],
+            mmproj_filename=row["mmproj_filename"],
             target_drive_path=row["target_drive_path"],
             engine_hint=row["engine_hint"],
             session_name=row["session_name"],
@@ -472,9 +490,9 @@ class Database:
                 INSERT INTO download_jobs (
                     id, repo_id, filename, target_drive_path, engine_hint, session_name,
                     used_cpu_vm, status, progress_pct, downloaded_bytes, total_bytes,
-                    speed_mbps, message, error, created_at, updated_at
+                    speed_mbps, message, error, created_at, updated_at, mmproj_filename
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     job.id,
@@ -493,6 +511,7 @@ class Database:
                     job.error,
                     job.created_at,
                     job.updated_at,
+                    job.mmproj_filename,
                 ),
             )
             await conn.commit()

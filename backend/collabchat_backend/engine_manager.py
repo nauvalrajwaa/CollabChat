@@ -4,17 +4,30 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import logging
 import posixpath
-import shlex
+import re
 import time
 from typing import Any
+
+import httpx
 
 from collabchat_backend.colab_bridge import ColabBridgeError, colab_bridge
 from collabchat_backend.config import settings
 from collabchat_backend.db import db
 from collabchat_backend.event_bus import event_bus, utc_now_iso
+from collabchat_backend.llama_release import get_cuda_builds
+from collabchat_backend.remote_jobs import (
+    PROCESS_HELPERS,
+    download_script,
+    launch_code,
+    llama_install_script,
+    parse_last_json,
+    run_remote_job,
+    stage_script,
+    tail_code,
+    vllm_install_script,
+)
 from collabchat_backend.schemas import (
     EngineStatus,
     GpuTelemetry,
@@ -25,13 +38,33 @@ from collabchat_backend.ssh_tunnel import SshTunnelManager
 
 logger = logging.getLogger(__name__)
 
+_LLAMA_BIN_DIR = "/content/bin/llama-cpp"
+_LLAMA_LIBRARY_PATH = f"{_LLAMA_BIN_DIR}:/usr/lib64-nvidia:/usr/local/cuda/lib64"
+_VM_MODELS_DIR = "/content/models"
+_ENGINE_LOG = "/tmp/collabchat_engine.log"
+_ENGINE_PID = "/tmp/collabchat_engine.pid"
+# States in which the kernel is unavailable, so sampling the VM would only queue up behind it.
+_KERNEL_BUSY_STATES = ("provisioning", "mounting_drive")
+
+
+def explain_engine_log(log: str, limit: int = 8) -> str:
+    """Pick the lines of a dead engine's log that say why it died."""
+    lines = [
+        # llama.cpp starts every line with a "0.01.204.696 E " time stamp.
+        re.sub(r"^[\d.]+ ([A-Z] )", r"\1", line.strip())
+        for line in log.splitlines()
+        if line.strip() and not re.search(r"\[0x[0-9a-f]+\]$", line)
+    ]
+    errors = [x for x in lines if re.search(r"^E |error|exception|failed|out of memory", x, re.I)]
+    return "\n".join(re.sub(r"^E\s+", "", x) for x in (errors or lines)[-limit:])
+
 
 def build_llama_server_command(
     model_path: str,
     *,
     binary_path: str = "/content/bin/llama-cpp/llama-server",
     host: str = "127.0.0.1",
-    port: int = 8080,
+    port: int = settings.remote_engine_port,
     context_length: int = 8192,
     gpu_layers: int = -1,
     flash_attention: bool = True,
@@ -69,104 +102,11 @@ def build_llama_server_command(
     return cmd
 
 
-def build_llama_bootstrap_script(
-    drive_bin_dir: str = "/content/drive/MyDrive/CollabChat/bin/llama-cpp",
-) -> str:
-    """Build remote bootstrap script that restores or installs CUDA llama-server."""
-    quoted_drive_dir = shlex.quote(drive_bin_dir)
-    return f"""#!/usr/bin/env bash
-set -euo pipefail
-
-LOCAL_BIN_DIR="/content/bin/llama-cpp"
-DRIVE_BIN_DIR={quoted_drive_dir}
-mkdir -p "$LOCAL_BIN_DIR"
-
-export LD_LIBRARY_PATH="$LOCAL_BIN_DIR:${{LD_LIBRARY_PATH:-}}"
-
-if [[ -x "$LOCAL_BIN_DIR/llama-server" ]] && "$LOCAL_BIN_DIR/llama-server" --version >/dev/null 2>&1; then
-  echo "LLAMA_READY_LOCAL"
-  exit 0
-fi
-
-if [[ -x "$DRIVE_BIN_DIR/llama-server" ]]; then
-  echo "Restoring cached llama.cpp binary from Google Drive..."
-  cp -a "$DRIVE_BIN_DIR/." "$LOCAL_BIN_DIR/"
-  chmod +x "$LOCAL_BIN_DIR/llama-server" || true
-  if "$LOCAL_BIN_DIR/llama-server" --version >/dev/null 2>&1; then
-    echo "LLAMA_READY_FROM_DRIVE"
-    exit 0
-  fi
-fi
-
-echo "Fetching latest llama.cpp Ubuntu CUDA release from GitHub..."
-ARCHIVE_URL=$(python3 - <<'PY'
-import json, urllib.request
-req = urllib.request.Request(
-    "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest",
-    headers={{"User-Agent": "CollabChat"}},
-)
-with urllib.request.urlopen(req, timeout=20) as r:
-    data = json.loads(r.read().decode("utf-8"))
-assets = data.get("assets", [])
-picked = ""
-for a in assets:
-    name = a.get("name", "").lower()
-    if "ubuntu" in name and "x64" in name and "cuda" in name and name.endswith(".tar.gz"):
-        picked = a.get("browser_download_url", "")
-        break
-if not picked:
-    for a in assets:
-        name = a.get("name", "").lower()
-        if "ubuntu" in name and "x64" in name and name.endswith(".tar.gz"):
-            picked = a.get("browser_download_url", "")
-            break
-print(picked)
-PY
-)
-
-BINARY_OK=0
-if [[ -n "$ARCHIVE_URL" ]]; then
-  echo "Downloading $ARCHIVE_URL..."
-  rm -rf /tmp/llama-release && mkdir -p /tmp/llama-release
-  curl -fL "$ARCHIVE_URL" -o /tmp/llama-release/llama.tar.gz
-  tar -xzf /tmp/llama-release/llama.tar.gz -C /tmp/llama-release
-  FOUND_BIN=$(find /tmp/llama-release -type f -name "llama-server" | head -n 1 || true)
-  if [[ -n "$FOUND_BIN" ]]; then
-    BIN_PARENT=$(dirname "$FOUND_BIN")
-    cp -a "$BIN_PARENT/." "$LOCAL_BIN_DIR/"
-    chmod +x "$LOCAL_BIN_DIR/llama-server"
-    if "$LOCAL_BIN_DIR/llama-server" --version >/dev/null 2>&1; then
-      BINARY_OK=1
-    fi
-  fi
-fi
-
-if [[ "$BINARY_OK" -eq 0 ]]; then
-  echo "Prebuilt binary incompatible or missing; compiling llama.cpp with GGML_CUDA=ON..."
-  rm -rf /tmp/llama-src
-  git clone --depth 1 https://github.com/ggml-org/llama.cpp /tmp/llama-src
-  cmake -S /tmp/llama-src -B /tmp/llama-src/build -DGGML_CUDA=ON -DLLAMA_BUILD_SERVER=ON -DCMAKE_CUDA_ARCHITECTURES="75;80;89;90"
-  cmake --build /tmp/llama-src/build --target llama-server -j"$(nproc)"
-  cp -a /tmp/llama-src/build/bin/* "$LOCAL_BIN_DIR/"
-  chmod +x "$LOCAL_BIN_DIR/llama-server"
-fi
-
-"$LOCAL_BIN_DIR/llama-server" --version
-
-if [[ -d "/content/drive/MyDrive" ]]; then
-  echo "Caching llama.cpp binary to Google Drive..."
-  mkdir -p "$DRIVE_BIN_DIR"
-  cp -a "$LOCAL_BIN_DIR/." "$DRIVE_BIN_DIR/" || true
-fi
-echo "LLAMA_READY_INSTALLED"
-"""
-
-
 def build_vllm_server_command(
     model_path: str,
     *,
     host: str = "127.0.0.1",
-    port: int = 8080,
+    port: int = settings.remote_engine_port,
     gpu_memory_utilization: float = 0.90,
     max_model_len: int = 8192,
     quantization: str | None = None,
@@ -219,11 +159,17 @@ class EngineManager:
             remote_port=settings.remote_engine_port,
             should_keep_alive=lambda: self.status.state == "running",
             on_status_change=self._on_tunnel_status_change,
+            on_vm_lost=lambda: self._set_state(
+                "error",
+                "VM ended",
+                error="Colab ended this VM (time limit or idle). Load the model again to continue.",
+            ),
         )
         self._load_task: asyncio.Task[None] | None = None
         self._log_tail_task: asyncio.Task[None] | None = None
         self._idle_watchdog_task: asyncio.Task[None] | None = None
         self._last_activity_mono: float = time.monotonic()
+        self._previous_session: str | None = None
 
     def _on_tunnel_status_change(self, connected: bool) -> None:
         self.status.tunnel_connected = connected
@@ -235,7 +181,17 @@ class EngineManager:
     def _set_state(self, state: Any, message: str = "", error: str | None = None) -> None:
         self.status.state = state
         self.status.progress_message = message
+        self.status.progress_pct = None
         self.status.error_message = error
+        self._emit_status()
+
+    async def _on_job_progress(self, event: dict[str, Any]) -> None:
+        phase = str(event.get("phase") or "working")
+        speed = float(event.get("speed_mbps") or 0.0)
+        self.status.progress_pct = float(event["pct"]) if event.get("total") else None
+        self.status.progress_message = phase.capitalize() + (
+            f" at {speed:.0f} MB/s" if speed >= 1 else ""
+        )
         self._emit_status()
 
     def touch_activity(self) -> None:
@@ -261,16 +217,40 @@ class EngineManager:
     async def _idle_watchdog_loop(self) -> None:
         while True:
             await asyncio.sleep(60)
-            if self.status.state != "running" or self.status.idle_timeout_min <= 0:
-                continue
-            idle_sec = time.monotonic() - self._last_activity_mono
-            if idle_sec >= self.status.idle_timeout_min * 60:
-                event_bus.add_log(
-                    "warn",
-                    "watchdog",
-                    f"Engine idle for {int(idle_sec // 60)}m (limit {self.status.idle_timeout_min}m). Shutting down to save Compute Units.",
-                )
-                await self.unload_model(stop_vm=self.status.stop_vm_on_idle)
+            try:
+                await self._check_idle()
+            except Exception:
+                # The guard protects the user's balance, so one failed check must not end it.
+                logger.exception("Idle check failed")
+
+    async def _check_idle(self) -> None:
+        """Stop the engine, or VMs left without one, once the idle limit is reached."""
+        limit_sec = self.status.idle_timeout_min * 60
+        if limit_sec <= 0 or time.monotonic() - self._last_activity_mono < limit_sec:
+            return
+        if self.status.state in ("running", "error"):
+            event_bus.add_log(
+                "warn",
+                "watchdog",
+                f"Idle for {self.status.idle_timeout_min} min. Unloading to save compute units.",
+            )
+            await self.unload_model(stop_vm=self.status.stop_vm_on_idle)
+        elif self.status.state == "idle" and self.status.stop_vm_on_idle:
+            for name in await self._idle_app_sessions():
+                event_bus.add_log("warn", "watchdog", f"Stopping unused VM '{name}'.")
+                await colab_bridge.stop_session(name)
+
+    async def _idle_app_sessions(self) -> list[str]:
+        """VMs this app created that no download is using; never the user's own notebooks."""
+        listed = await colab_bridge.list_sessions()
+        active = ("queued", "provisioning", "mounting_drive", "downloading", "finalizing")
+        busy = {j.session_name for j in await db.list_download_jobs(50) if j.status in active}
+        prefix = f"{settings.default_session_prefix}-"
+        return [
+            s.name
+            for s in listed.sessions
+            if not s.is_orphan and s.name.startswith(prefix) and s.name not in busy
+        ]
 
     async def set_idle_policy(self, req: IdlePolicyRequest) -> EngineStatus:
         self.status.idle_timeout_min = req.idle_timeout_min
@@ -278,16 +258,23 @@ class EngineManager:
         self._emit_status()
         return self.status
 
-    async def load_model(self, req: LoadModelRequest) -> EngineStatus:
-        """Begin asynchronous model loading onto a Colab GPU VM."""
+    async def cancel_load(self) -> None:
+        """Cancel a load in progress and wait for its cleanup."""
         if self._load_task is not None and not self._load_task.done():
             self._load_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self._load_task
 
+    async def load_model(self, req: LoadModelRequest) -> EngineStatus:
+        """Begin asynchronous model loading onto a Colab GPU VM."""
+        await self.cancel_load()
+
         await self._stop_running_engine_only()
 
-        model_name = req.model_path or req.hf_filename or req.hf_repo_id or "model"
+        model_name = req.hf_repo_id or "model"
+        if req.model_path or req.hf_filename:
+            file_name = posixpath.basename(req.model_path or req.hf_filename or "")
+            model_name = re.sub(r"(-\d{5}-of-\d{5})?\.gguf$", "", file_name)
         model_id = req.drive_model_id or req.hf_repo_id or model_name
         if req.drive_model_id:
             record = await db.get_drive_model(req.drive_model_id)
@@ -295,6 +282,7 @@ class EngineManager:
                 model_name = record.name
                 model_id = record.id
 
+        self._previous_session = self.status.session_name
         self.status = EngineStatus(
             state="provisioning",
             engine=req.engine,
@@ -313,14 +301,28 @@ class EngineManager:
             kv_cache_quant=req.kv_cache_quant,
             idle_timeout_min=self.status.idle_timeout_min,
             stop_vm_on_idle=self.status.stop_vm_on_idle,
-            progress_message="Preparing Colab VM session...",
+            progress_message="Looking for a VM",
         )
         self._emit_status()
         self._load_task = asyncio.create_task(self._run_load_pipeline(req))
         return self.status
 
+    async def _release_other_gpu(self, req: LoadModelRequest) -> None:
+        """Stop the VM of the previous model when the new one runs elsewhere, so it stops billing."""
+        previous, self._previous_session = self._previous_session, None
+        if previous is None or req.session_name == previous:
+            return
+        listed = await colab_bridge.list_sessions()
+        old = next((s for s in listed.sessions if s.name == previous), None)
+        if old is None or (req.session_name is None and old.accelerator == req.gpu):
+            return
+        if previous in await self._idle_app_sessions():
+            self._set_state("provisioning", f"Stopping the {old.accelerator} VM")
+            await colab_bridge.stop_session(previous)
+
     async def _run_load_pipeline(self, req: LoadModelRequest) -> None:
         try:
+            await self._release_other_gpu(req)
             session_name = await self._ensure_session(req)
             self.status.session_name = session_name
 
@@ -329,43 +331,27 @@ class EngineManager:
             )
             source_path = req.model_path or (drive_model.drive_path if drive_model else None)
             mmproj_path = req.mmproj_path or (drive_model.mmproj_path if drive_model else None)
-            drive_required_for_model = req.model_source == "drive" or bool(
-                source_path and source_path.startswith(settings.drive_mount_path)
-            )
-            needs_drive = drive_required_for_model or req.engine == "llama.cpp"
-
-            if needs_drive and req.auto_mount_drive:
-                self._set_state("mounting_drive", f"Mounting Google Drive on '{session_name}'...")
+            # Models from Hugging Face go straight to the VM, so they need no Drive permission.
+            if req.model_source == "drive" and req.auto_mount_drive:
+                self._set_state("mounting_drive", "Connecting Google Drive")
                 mount_res = await colab_bridge.mount_drive(
                     session_name, path=settings.drive_mount_path
                 )
                 if mount_res.status == "consent_required":
                     self._set_state(
                         "mounting_drive",
-                        "Waiting for 1-click Google Drive consent in UI...",
+                        "Waiting for your Google Drive approval",
                     )
                     mounted_ok = await colab_bridge.wait_for_mount_completion(
                         session_name, timeout_sec=300.0
                     )
                     if not mounted_ok:
-                        if drive_required_for_model:
-                            raise ColabBridgeError("Google Drive mount consent was not completed.")
-                        event_bus.add_log(
-                            "warn",
-                            "drive",
-                            "Continuing Hugging Face load without Drive binary cache.",
-                        )
+                        raise ColabBridgeError("Google Drive access was not approved.")
                 elif mount_res.status == "error":
-                    if drive_required_for_model:
-                        raise ColabBridgeError(mount_res.message)
-                    event_bus.add_log(
-                        "warn",
-                        "drive",
-                        f"Skipping optional Drive mount ({mount_res.message}).",
-                    )
+                    raise ColabBridgeError(mount_res.message)
 
             # Resolve model path on VM (stage to NVMe or download from HF if needed)
-            self._set_state("staging", "Preparing model files & inference engine...")
+            self._set_state("staging", "Preparing model files")
             resolved_model_path, resolved_mmproj_path = await self._prepare_model_on_vm(
                 session_name, req, source_path, mmproj_path
             )
@@ -386,7 +372,13 @@ class EngineManager:
                     alias=self.status.model_name,
                     extra_args=req.extra_args,
                 )
-                env_prefix = "LD_LIBRARY_PATH=/content/bin/llama-cpp:${LD_LIBRARY_PATH:-} "
+                engine_env = {
+                    "LD_LIBRARY_PATH": _LLAMA_LIBRARY_PATH,
+                    # Keeps compiled GPU code for the next model on this VM; the default
+                    # size limit is too small for all of it.
+                    "CUDA_CACHE_PATH": "/content/.cuda-cache",
+                    "CUDA_CACHE_MAXSIZE": str(4 * 1024**3),
+                }
             else:
                 await self._bootstrap_vllm(session_name)
                 reasoning_parser = None
@@ -407,16 +399,16 @@ class EngineManager:
                     extra_args=req.extra_args,
                 )
                 hf_token = await db.get_hf_token()
-                env_prefix = f"HF_TOKEN={shlex.quote(hf_token)} " if hf_token else ""
+                engine_env = {"HF_TOKEN": hf_token} if hf_token else {}
 
-            self._set_state("starting", f"Starting {req.engine} server on '{session_name}'...")
-            await self._launch_remote_server(session_name, env_prefix, cmd)
+            self._set_state("starting", "Loading the model into GPU memory")
+            await self._launch_remote_server(session_name, engine_env, cmd)
 
             # Start background log tailer & wait for remote server health
             self._log_tail_task = asyncio.create_task(self._tail_remote_logs(session_name))
-            await self._wait_remote_health(session_name, timeout_sec=360.0)
+            await self._wait_remote_health(session_name, timeout_sec=900.0)
 
-            self._set_state("starting", "Opening encrypted SSH tunnel...")
+            self._set_state("starting", "Connecting to this Mac")
             tunnel_ok = await self.tunnel.start(
                 session_name,
                 local_port=settings.tunnel_local_port,
@@ -437,24 +429,31 @@ class EngineManager:
                     "SSH tunnel opened, but inference server did not answer on /v1/models."
                 )
 
+            if req.engine == "llama.cpp":
+                self._set_state("starting", "Warming up the GPU")
+                await self._warm_up(self.tunnel.local_port)
+
             self.status.tunnel_connected = True
+            self.status.tunnel_local_port = self.tunnel.local_port
             self.status.started_at = utc_now_iso()
             self.touch_activity()
-            self._set_state(
-                "running", f"{req.engine} ready on 127.0.0.1:{settings.tunnel_local_port}"
-            )
+            self._set_state("running", "Ready")
             event_bus.add_log(
                 "info",
                 "engine",
                 f"Model '{self.status.model_name}' running on {session_name} ({req.engine}).",
             )
         except asyncio.CancelledError:
-            self._set_state("idle", "Model loading cancelled.")
+            if self.status.session_name:
+                await colab_bridge.cancel_session_consents(self.status.session_name)
+            self._set_state("idle", "Cancelled")
             raise
         except Exception as exc:
             logger.exception("Engine load failed")
             event_bus.add_log("error", "engine", f"Failed to load model: {exc}")
             self._set_state("error", "Model load failed", error=str(exc))
+            # Starts the idle countdown for a VM that is up but has no working engine.
+            self.touch_activity()
 
     async def _ensure_session(self, req: LoadModelRequest) -> str:
         listed = await colab_bridge.list_sessions()
@@ -465,14 +464,16 @@ class EngineManager:
                 return found.name
             if not req.auto_create_session:
                 raise ColabBridgeError(f"Colab session '{req.session_name}' does not exist.")
-            created = await colab_bridge.create_session(
+            created = await colab_bridge.allocate_session(
                 name=req.session_name, gpu=req.gpu, high_mem=req.high_mem
             )
             self.status.gpu = created.accelerator
             return created.name
 
         # Reuse matching GPU session if already active
-        matching = next((s for s in listed.sessions if s.accelerator == req.gpu), None)
+        matching = next(
+            (s for s in listed.sessions if s.accelerator == req.gpu and not s.is_orphan), None
+        )
         if matching is not None:
             self.status.gpu = matching.accelerator
             return matching.name
@@ -480,8 +481,8 @@ class EngineManager:
         if not req.auto_create_session:
             raise ColabBridgeError("No matching active Colab session found.")
 
-        self._set_state("provisioning", f"Allocating Colab {req.gpu} VM...")
-        created = await colab_bridge.create_session(gpu=req.gpu, high_mem=req.high_mem)
+        self._set_state("provisioning", f"Requesting a {req.gpu} from Colab")
+        created = await colab_bridge.allocate_session(gpu=req.gpu, high_mem=req.high_mem)
         self.status.gpu = created.accelerator
         return created.name
 
@@ -499,229 +500,149 @@ class EngineManager:
                 return req.hf_repo_id, None
 
             hf_token = await db.get_hf_token()
-            target_dir = f"/content/models/{req.hf_repo_id.replace('/', '--')}"
-            filename = req.hf_filename or ""
-            py_code = f"""
-import os, subprocess, sys
-os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
-try:
-    import huggingface_hub, hf_transfer
-except ImportError:
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "huggingface_hub", "hf_transfer"])
-from huggingface_hub import hf_hub_download, snapshot_download
-os.makedirs({target_dir!r}, exist_ok=True)
-token = {hf_token!r} or None
-if {bool(filename)!r}:
-    out = hf_hub_download(repo_id={req.hf_repo_id!r}, filename={filename!r}, local_dir={target_dir!r}, token=token)
-else:
-    out = snapshot_download(repo_id={req.hf_repo_id!r}, local_dir={target_dir!r}, token=token)
-print("MODEL_PATH=" + out)
-"""
-            stdout, stderr, ok = await colab_bridge.execute_code(
-                session_name, py_code, timeout=1800.0
+            wanted = [f for f in (req.hf_filename, req.hf_mmproj_filename) if f]
+            result = await run_remote_job(
+                session_name,
+                download_script(
+                    req.hf_repo_id,
+                    wanted,
+                    f"{_VM_MODELS_DIR}/{req.hf_repo_id.replace('/', '--')}",
+                ),
+                self._on_job_progress,
+                env={"HF_TOKEN": hf_token} if hf_token else None,
             )
-            if not ok:
-                raise ColabBridgeError(f"Hugging Face download on VM failed: {stderr}")
-            for line in stdout.splitlines():
-                if line.startswith("MODEL_PATH="):
-                    return line.split("=", 1)[1].strip(), mmproj_path
-            raise ColabBridgeError("Could not determine downloaded model path on VM.")
+            if req.hf_mmproj_filename:
+                mmproj_path = posixpath.join(
+                    f"{_VM_MODELS_DIR}/{req.hf_repo_id.replace('/', '--')}", req.hf_mmproj_filename
+                )
+            return str(result["path"]), mmproj_path
 
         if not source_path:
             raise ColabBridgeError(
                 "model_path or drive_model_id is required when model_source='drive'."
             )
-
         if req.storage_mode == "direct_drive" or not source_path.startswith(
             settings.drive_mount_path
         ):
             return source_path, mmproj_path
 
-        # Stage model (and shards / mmproj) from Google Drive to fast local NVMe (/content/models)
-        event_bus.add_log(
-            "info", "staging", f"Staging {source_path} to VM NVMe (/content/models)..."
+        result = await run_remote_job(
+            session_name,
+            stage_script(
+                source_path, mmproj_path, f"{settings.drive_mount_path}/MyDrive", _VM_MODELS_DIR
+            ),
+            self._on_job_progress,
         )
-        py_stage = f"""
-import glob, os, re, shutil
-src = {source_path!r}
-mmproj_src = {mmproj_path!r}
-dst_root = "/content/models"
-os.makedirs(dst_root, exist_ok=True)
-
-def copy_file(s, d):
-    os.makedirs(os.path.dirname(d), exist_ok=True)
-    if os.path.exists(d) and os.path.getsize(d) == os.path.getsize(s):
-        return d
-    shutil.copy2(s, d)
-    return d
-
-rel = os.path.relpath(src, "/content/drive/MyDrive") if src.startswith("/content/drive/MyDrive") else os.path.basename(src)
-dst = os.path.join(dst_root, rel)
-
-if os.path.isdir(src):
-    if not os.path.exists(dst):
-        shutil.copytree(src, dst)
-    else:
-        for root, _, files in os.walk(src):
-            for f in files:
-                sf = os.path.join(root, f)
-                df = os.path.join(dst, os.path.relpath(sf, src))
-                copy_file(sf, df)
-else:
-    m = re.match(r"^(.+)-(\\d{{5}})-of-(\\d{{5}})\\.gguf$", os.path.basename(src), re.I)
-    if m:
-        prefix = m.group(1)
-        src_dir = os.path.dirname(src)
-        dst_dir = os.path.dirname(dst)
-        for shard in sorted(glob.glob(os.path.join(src_dir, f"{{prefix}}-*-of-*.gguf"))):
-            copy_file(shard, os.path.join(dst_dir, os.path.basename(shard)))
-    else:
-        copy_file(src, dst)
-
-mm_dst = None
-if mmproj_src and os.path.exists(mmproj_src):
-    mm_rel = os.path.relpath(mmproj_src, "/content/drive/MyDrive") if mmproj_src.startswith("/content/drive/MyDrive") else os.path.basename(mmproj_src)
-    mm_dst = copy_file(mmproj_src, os.path.join(dst_root, mm_rel))
-
-print("STAGED_MODEL=" + dst)
-if mm_dst:
-    print("STAGED_MMPROJ=" + mm_dst)
-"""
-        stdout, stderr, ok = await colab_bridge.execute_code(session_name, py_stage, timeout=1800.0)
-        if not ok:
-            raise ColabBridgeError(f"NVMe staging failed: {stderr}")
-
-        staged_model = source_path
-        staged_mmproj = mmproj_path
-        for line in stdout.splitlines():
-            if line.startswith("STAGED_MODEL="):
-                staged_model = line.split("=", 1)[1].strip()
-            elif line.startswith("STAGED_MMPROJ="):
-                staged_mmproj = line.split("=", 1)[1].strip()
-        return staged_model, staged_mmproj
+        return str(result["path"]), result.get("mmproj") or mmproj_path
 
     async def _bootstrap_llama_cpp(self, session_name: str) -> None:
-        script = build_llama_bootstrap_script(
-            posixpath.join(settings.drive_bin_full_path, "llama-cpp")
+        self._set_state("staging", "Preparing the inference engine")
+        result = await run_remote_job(
+            session_name,
+            llama_install_script(
+                await get_cuda_builds(),
+                bin_dir=_LLAMA_BIN_DIR,
+                ld_library_path=_LLAMA_LIBRARY_PATH,
+                drive_cache=posixpath.join(settings.drive_bin_full_path, "llama-cpp"),
+                drive_root=f"{settings.drive_mount_path}/MyDrive",
+            ),
+            self._on_job_progress,
         )
-        py_code = (
-            "import subprocess, pathlib\n"
-            f"p = pathlib.Path('/tmp/bootstrap_llama.sh')\n"
-            f"p.write_text({script!r})\n"
-            "p.chmod(0o755)\n"
-            "res = subprocess.run(['bash', str(p)], text=True, capture_output=True)\n"
-            "print(res.stdout)\n"
-            "if res.returncode != 0:\n"
-            "    raise RuntimeError(res.stderr or 'llama.cpp bootstrap failed')\n"
+        event_bus.add_log(
+            "info", "llama.cpp", f"Engine {result.get('source')}: {result.get('devices')}"
         )
-        stdout, stderr, ok = await colab_bridge.execute_code(session_name, py_code, timeout=900.0)
-        if stdout.strip():
-            for line in stdout.strip().splitlines()[-8:]:
-                event_bus.add_log("info", "llama.cpp", line)
-        if not ok:
-            raise ColabBridgeError(f"llama.cpp bootstrap failed: {stderr}")
 
     async def _bootstrap_vllm(self, session_name: str) -> None:
-        py_code = """
-import importlib.util, subprocess, sys
-if importlib.util.find_spec("vllm") is None:
-    print("Installing vLLM on Colab VM...")
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "vllm"])
-print("VLLM_READY")
-"""
-        stdout, stderr, ok = await colab_bridge.execute_code(session_name, py_code, timeout=900.0)
-        if stdout.strip():
-            event_bus.add_log("info", "vllm", stdout.strip().splitlines()[-1])
-        if not ok:
-            raise ColabBridgeError(f"vLLM install failed: {stderr}")
+        self._set_state("staging", "Preparing the inference engine")
+        await run_remote_job(session_name, vllm_install_script(), self._on_job_progress)
 
     async def _launch_remote_server(
-        self, session_name: str, env_prefix: str, cmd: list[str]
+        self, session_name: str, env: dict[str, str], cmd: list[str]
     ) -> None:
-        quoted_cmd = " ".join(shlex.quote(arg) for arg in cmd)
-        bash_cmd = (
-            "pkill -f '/content/bin/llama-cpp/llama-server' >/dev/null 2>&1 || true; "
-            "pkill -f 'vllm.entrypoints.openai.api_server' >/dev/null 2>&1 || true; "
-            "rm -f /tmp/collabchat_engine.log /tmp/collabchat_engine.pid; "
-            f"{env_prefix}nohup {quoted_cmd} > /tmp/collabchat_engine.log 2>&1 < /dev/null & "
-            "echo $! > /tmp/collabchat_engine.pid; "
-            "sleep 1; cat /tmp/collabchat_engine.pid"
-        )
-        py_code = (
-            "import subprocess\n"
-            f"out = subprocess.check_output(['bash', '-lc', {bash_cmd!r}], text=True)\n"
-            "print('PID=' + out.strip())\n"
-        )
-        stdout, stderr, ok = await colab_bridge.execute_code(session_name, py_code, timeout=30.0)
+        code = launch_code(cmd, log_path=_ENGINE_LOG, pid_path=_ENGINE_PID, env=env)
+        stdout, stderr, ok = await colab_bridge.execute_code(session_name, code, timeout=60.0)
         if not ok:
             raise ColabBridgeError(f"Failed launching remote inference server: {stderr}")
         event_bus.add_log("info", "engine", f"Remote process started ({stdout.strip()})")
 
     async def _tail_remote_logs(self, session_name: str) -> None:
+        """Mirror the engine log locally and notice when a running engine dies."""
         offset = 0
         while self.status.state in ("starting", "running"):
-            py_code = f"""
-import os
-p = "/tmp/collabchat_engine.log"
-if os.path.exists(p):
-    with open(p, "r", errors="replace") as f:
-        f.seek({offset})
-        chunk = f.read(16384)
-        new_off = f.tell()
-    print(f"OFFSET={{new_off}}")
-    print(chunk, end="")
-"""
             try:
-                stdout, _, ok = await colab_bridge.execute_code(session_name, py_code, timeout=15.0)
-                if ok and stdout:
-                    lines = stdout.splitlines()
-                    if lines and lines[0].startswith("OFFSET="):
-                        offset = int(lines[0].split("=", 1)[1])
-                        for log_line in lines[1:]:
-                            if log_line.strip():
-                                event_bus.add_log("info", self.status.engine or "engine", log_line)
-            except Exception:
-                pass
-            await asyncio.sleep(3.0)
+                stdout, _, ok = await colab_bridge.execute_code(
+                    session_name, tail_code(_ENGINE_LOG, _ENGINE_PID, offset), timeout=15.0
+                )
+                info = parse_last_json(stdout) if ok else None
+            except Exception as exc:
+                logger.debug("Log tail failed: %s", exc)
+                info = None
+            if info is not None:
+                offset = info["offset"]
+                for line in info["text"].splitlines():
+                    if line.strip():
+                        event_bus.add_log("info", self.status.engine or "engine", line)
+                if not info["alive"] and self.status.state == "running":
+                    self._set_state(
+                        "error",
+                        "Engine stopped",
+                        error="The engine on the VM stopped (often out of GPU memory). "
+                        "See the log, then load the model again.",
+                    )
+                    self.touch_activity()
+                    return
+            await asyncio.sleep(3.0 if self.status.state == "starting" else 10.0)
 
     async def _wait_remote_health(self, session_name: str, timeout_sec: float = 300.0) -> None:
         deadline = time.monotonic() + timeout_sec
-        port = settings.remote_engine_port
-        while time.monotonic() < deadline:
-            py_code = f"""
-import os, urllib.request
-pid_alive = False
-if os.path.exists("/tmp/collabchat_engine.pid"):
-    pid = open("/tmp/collabchat_engine.pid").read().strip()
-    pid_alive = bool(pid and os.path.exists(f"/proc/{{pid}}"))
-healthy = False
-for path in ("/v1/models", "/health"):
-    try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}{{path}}", timeout=2) as r:
-            if r.status == 200:
-                healthy = True
-                break
-    except Exception:
-        pass
-print(f"ALIVE={{pid_alive}} HEALTHY={{healthy}}")
+        health_code = f"""{PROCESS_HELPERS}
+import json, urllib.request
+cc_pid = cc_read_pid({_ENGINE_PID!r})
+cc_ok = False
+try:
+    # /v1/models answers before the weights are in; llama.cpp's /health does not.
+    for cc_path in ("/health", "/v1/models"):
+        with urllib.request.urlopen(f"http://127.0.0.1:{settings.remote_engine_port}{{cc_path}}", timeout=3) as r:
+            cc_ok = r.status == 200
+        if not cc_ok:
+            break
+except OSError:
+    cc_ok = False
+cc_tail = ""
+if not cc_ok and not (cc_pid and cc_alive(cc_pid)) and os.path.exists({_ENGINE_LOG!r}):
+    cc_tail = open({_ENGINE_LOG!r}, errors="replace").read()[-20000:]
+print(json.dumps({{"alive": bool(cc_pid and cc_alive(cc_pid)), "healthy": cc_ok, "tail": cc_tail}}))
 """
-            stdout, _, ok = await colab_bridge.execute_code(session_name, py_code, timeout=15.0)
-            if ok:
-                if "HEALTHY=True" in stdout:
+        while time.monotonic() < deadline:
+            stdout, _, ok = await colab_bridge.execute_code(session_name, health_code, timeout=20.0)
+            info = parse_last_json(stdout) if ok else None
+            if info is not None:
+                if info["healthy"]:
                     return
-                if "ALIVE=False" in stdout:
-                    tail_out, _, _ = await colab_bridge.execute_code(
-                        session_name,
-                        "import pathlib; p=pathlib.Path('/tmp/collabchat_engine.log'); print(p.read_text(errors='replace')[-2000:] if p.exists() else '')",
-                        timeout=15.0,
-                    )
+                if not info["alive"]:
                     raise ColabBridgeError(
-                        f"Inference server exited unexpectedly:\n{tail_out.strip()}"
+                        f"The engine could not start:\n{explain_engine_log(info['tail'])}"
                     )
             await asyncio.sleep(2.5)
-        raise ColabBridgeError(
-            f"Timed out waiting for remote engine health after {int(timeout_sec)}s."
-        )
+        raise ColabBridgeError(f"The engine was not ready after {int(timeout_sec)}s.")
+
+    async def _warm_up(self, port: int, timeout_sec: float = 300.0) -> None:
+        """Generate a few tokens, so that the user's first message is not the slow one.
+
+        On older GPUs such as the T4 the driver compiles llama.cpp's kernels on first use,
+        which takes over a minute.
+        """
+        body = {
+            "messages": [{"role": "user", "content": "Count from one to fifty. " * 20}],
+            "max_tokens": 32,
+        }
+        try:
+            async with httpx.AsyncClient(timeout=timeout_sec) as client:
+                resp = await client.post(f"http://127.0.0.1:{port}/v1/chat/completions", json=body)
+                resp.raise_for_status()
+        except httpx.HTTPError as exc:
+            # The model may still answer real messages, so this is not a failed load.
+            event_bus.add_log("warn", "engine", f"Warm-up did not finish: {exc!r}")
 
     async def _stop_running_engine_only(self) -> None:
         if self._log_tail_task is not None:
@@ -733,32 +654,24 @@ print(f"ALIVE={{pid_alive}} HEALTHY={{healthy}}")
         await self.tunnel.stop()
 
         if self.status.session_name:
-            kill_code = (
-                "import os, signal, subprocess\n"
-                "p = '/tmp/collabchat_engine.pid'\n"
-                "if os.path.exists(p):\n"
-                "    try:\n"
-                "        os.kill(int(open(p).read().strip()), signal.SIGTERM)\n"
-                "    except Exception:\n"
-                "        pass\n"
-                "subprocess.run(['bash', '-lc', 'pkill -f llama-server || pkill -f vllm.entrypoints.openai.api_server || true'])\n"
-            )
+            kill_code = f"{PROCESS_HELPERS}\ncc_kill({_ENGINE_PID!r})\n"
             with contextlib.suppress(Exception):
-                await colab_bridge.execute_code(self.status.session_name, kill_code, timeout=15.0)
+                await colab_bridge.execute_code(self.status.session_name, kill_code, timeout=30.0)
 
     async def unload_model(self, stop_vm: bool = False) -> EngineStatus:
         """Stop local tunnel + remote inference server, and optionally terminate Colab VM."""
-        if self._load_task is not None and not self._load_task.done():
-            self._load_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._load_task
+        await self.cancel_load()
 
         target_session = self.status.session_name
         await self._stop_running_engine_only()
 
+        stop_error: str | None = None
         if stop_vm and target_session:
-            with contextlib.suppress(Exception):
+            try:
                 await colab_bridge.stop_session(target_session)
+            except Exception as exc:
+                stop_error = f"VM '{target_session}' may still be running: {exc}"
+                event_bus.add_log("error", "colab", stop_error)
 
         self.status = EngineStatus(
             state="idle",
@@ -766,10 +679,12 @@ print(f"ALIVE={{pid_alive}} HEALTHY={{healthy}}")
             remote_port=settings.remote_engine_port,
             idle_timeout_min=self.status.idle_timeout_min,
             stop_vm_on_idle=self.status.stop_vm_on_idle,
-            progress_message="Idle",
         )
+        self.touch_activity()
         self._emit_status()
         event_bus.add_log("info", "engine", "Engine unloaded.")
+        if stop_error:
+            raise ColabBridgeError(stop_error)
         return self.status
 
     async def reconnect_tunnel(self) -> bool:
@@ -785,10 +700,11 @@ print(f"ALIVE={{pid_alive}} HEALTHY={{healthy}}")
         """Sample live nvidia-smi, system RAM, and disk/Drive free space from the active VM."""
         sampled_at = utc_now_iso()
         target = session_name or self.status.session_name
+        if self.status.state in _KERNEL_BUSY_STATES:
+            return GpuTelemetry(available=False, session_name=target, sampled_at=sampled_at)
         if not target:
             listed = await colab_bridge.list_sessions()
-            if listed.sessions:
-                target = listed.sessions[0].name
+            target = next((s.name for s in listed.sessions if not s.is_orphan), None)
 
         if not target:
             return GpuTelemetry(available=False, sampled_at=sampled_at)
@@ -866,13 +782,13 @@ if os.path.isdir(drive_root):
 
 print(json.dumps(data))
 """
-        stdout, _, ok = await colab_bridge.execute_code(target, py_code, timeout=15.0)
-        if not ok or not stdout.strip():
-            return GpuTelemetry(available=False, session_name=target, sampled_at=sampled_at)
-
         try:
-            payload = json.loads(stdout.strip().splitlines()[-1])
-        except ValueError:
+            stdout, _, ok = await colab_bridge.execute_code(target, py_code, timeout=15.0)
+        except Exception as exc:
+            logger.debug("Telemetry unavailable: %s", exc)
+            stdout, ok = "", False
+        payload = parse_last_json(stdout) if ok else None
+        if payload is None:
             return GpuTelemetry(available=False, session_name=target, sampled_at=sampled_at)
 
         return GpuTelemetry(

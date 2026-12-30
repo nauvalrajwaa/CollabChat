@@ -7,9 +7,11 @@ import contextlib
 import json
 import logging
 import posixpath
-import re
 import uuid
+from collections.abc import AsyncIterator
 from typing import Any
+
+import httpx
 
 from collabchat_backend.colab_bridge import ColabBridgeError, colab_bridge
 from collabchat_backend.config import settings
@@ -18,6 +20,7 @@ from collabchat_backend.engine_manager import engine_manager
 from collabchat_backend.event_bus import event_bus, utc_now_iso
 from collabchat_backend.gpu_catalog import extract_quantization
 from collabchat_backend.hf_hub import hf_hub
+from collabchat_backend.remote_jobs import download_script, run_remote_job
 from collabchat_backend.schemas import (
     DownloadJob,
     DriveDownloadRequest,
@@ -28,7 +31,8 @@ from collabchat_backend.schemas import (
 logger = logging.getLogger(__name__)
 
 _CPU_DL_SESSION = "collabchat-dl"
-_SPLIT_SHARD_RE = re.compile(r"^(.+)-\d{5}-of-\d{5}\.gguf$", re.IGNORECASE)
+_SNAPSHOT = "snapshot"
+NO_VM_MESSAGE = "Google Drive can only be read from a running Colab VM, and none is running."
 
 
 class DriveModelManager:
@@ -36,7 +40,8 @@ class DriveModelManager:
 
     def __init__(self) -> None:
         self._download_tasks: dict[str, asyncio.Task[None]] = {}
-        self._cancelled_jobs: set[str] = set()
+        # Serializes picking, starting and stopping the shared download VM.
+        self._vm_lock = asyncio.Lock()
 
     @staticmethod
     async def _drive_paths() -> tuple[str, str]:
@@ -69,45 +74,50 @@ class DriveModelManager:
             total_size_bytes=total_size,
         )
 
-    async def _pick_mounted_session(self, preferred: str | None = None) -> str:
+    async def _ensure_mounted(self, session_name: str) -> None:
+        """Mount Drive on a VM, waiting for the user's approval when Google asks for it."""
+        res = await colab_bridge.mount_drive(session_name, path=settings.drive_mount_path)
+        if res.status == "consent_required":
+            if not await colab_bridge.wait_for_mount_completion(session_name, timeout_sec=300.0):
+                raise ColabBridgeError("Google Drive access was not approved.")
+        elif res.status == "error":
+            raise ColabBridgeError(res.message)
+
+    @contextlib.asynccontextmanager
+    async def _drive_vm(self, preferred: str | None, allow_temp_vm: bool) -> AsyncIterator[str]:
+        """Yield a VM with Drive mounted; a temporary CPU VM is flushed and stopped afterwards."""
         listed = await colab_bridge.list_sessions()
+        usable = [s for s in listed.sessions if not s.is_orphan]
         if preferred:
-            match = next((s for s in listed.sessions if s.name == preferred), None)
-            if match is None:
-                raise ColabBridgeError(f"Colab session '{preferred}' not found.")
-            if not match.drive_mounted:
-                mount_res = await colab_bridge.mount_drive(
-                    preferred, path=settings.drive_mount_path
-                )
-                if mount_res.status == "consent_required":
-                    ok = await colab_bridge.wait_for_mount_completion(preferred, timeout_sec=300.0)
-                    if not ok:
-                        raise ColabBridgeError("Google Drive consent was not completed.")
-                elif mount_res.status == "error":
-                    raise ColabBridgeError(mount_res.message)
-            return preferred
+            usable = [s for s in usable if s.name == preferred]
+            if not usable:
+                raise ColabBridgeError(f"Colab VM '{preferred}' was not found.")
+        # Loading and downloading keep the kernel or the mount busy only briefly, so sharing is fine.
+        pick = next((s for s in usable if s.drive_mounted), usable[0] if usable else None)
+        if pick is not None:
+            if not pick.drive_mounted:
+                await self._ensure_mounted(pick.name)
+            yield pick.name
+            return
+        if not allow_temp_vm:
+            raise ColabBridgeError(NO_VM_MESSAGE)
+        created = await colab_bridge.allocate_session(name=_CPU_DL_SESSION, gpu="CPU")
+        try:
+            await self._ensure_mounted(created.name)
+            yield created.name
+        finally:
+            await colab_bridge.cancel_session_consents(created.name)
+            if not self._download_tasks:
+                await colab_bridge.stop_session(created.name)
 
-        mounted = next((s for s in listed.sessions if s.drive_mounted), None)
-        if mounted:
-            return mounted.name
-        if listed.sessions:
-            first = listed.sessions[0].name
-            mount_res = await colab_bridge.mount_drive(first, path=settings.drive_mount_path)
-            if mount_res.status == "consent_required":
-                ok = await colab_bridge.wait_for_mount_completion(first, timeout_sec=300.0)
-                if not ok:
-                    raise ColabBridgeError("Google Drive consent was not completed.")
-            elif mount_res.status == "error":
-                raise ColabBridgeError(mount_res.message)
-            return first
+    async def sync_from_drive(
+        self, session_name: str | None = None, allow_temp_vm: bool = False
+    ) -> DriveModelsResponse:
+        """Refresh the local model list from the Drive folder, which only a VM can read."""
+        async with self._drive_vm(session_name, allow_temp_vm) as target:
+            return await self._scan(target)
 
-        raise ColabBridgeError(
-            "No active Colab VM session found to scan Google Drive. Start a session or use cached models."
-        )
-
-    async def sync_from_drive(self, session_name: str | None = None) -> DriveModelsResponse:
-        """Scan configured Google Drive models folder on Colab VM and refresh SQLite cache."""
-        target = await self._pick_mounted_session(session_name)
+    async def _scan(self, target: str) -> DriveModelsResponse:
         _, drive_root = await self._drive_paths()
 
         scanner_py = f"""
@@ -182,7 +192,7 @@ for dirpath, dirnames, filenames in os.walk(root):
 
 print("DRIVE_SCAN_JSON=" + json.dumps(items))
 """
-        stdout, stderr, ok = await colab_bridge.execute_code(target, scanner_py, timeout=60.0)
+        stdout, stderr, ok = await colab_bridge.execute_code(target, scanner_py, timeout=180.0)
         if not ok:
             raise ColabBridgeError(f"Drive scan failed on '{target}': {stderr}")
 
@@ -191,6 +201,9 @@ print("DRIVE_SCAN_JSON=" + json.dumps(items))
             if line.startswith("DRIVE_SCAN_JSON="):
                 raw_list = json.loads(line.split("=", 1)[1])
                 break
+        else:
+            # Treating a missing result as "no models" would wipe the list.
+            raise ColabBridgeError(f"Drive scan on '{target}' returned nothing.")
 
         now = utc_now_iso()
         records: list[DriveModelRecord] = []
@@ -226,53 +239,41 @@ print("DRIVE_SCAN_JSON=" + json.dumps(items))
     async def list_downloads(self) -> list[DownloadJob]:
         return await db.list_download_jobs(limit=50)
 
+    @staticmethod
+    async def _resolve_file(req: DriveDownloadRequest) -> tuple[str, int]:
+        """Return the file to fetch and its size, never a whole repository of GGUF variants."""
+        try:
+            detail = await hf_hub.get_repo_detail(req.repo_id)
+        except httpx.HTTPError as exc:
+            raise ColabBridgeError(f"Could not read {req.repo_id} on Hugging Face: {exc}") from exc
+        if req.filename:
+            match = next((f for f in detail.files if f.filename == req.filename), None)
+            if match is None:
+                raise ColabBridgeError(f"{req.filename} is not in {req.repo_id}.")
+            return match.filename, match.size_bytes
+        if detail.files and not (req.engine_hint == "vllm" and detail.safetensors_total_bytes):
+            wanted = (req.quantization or "Q4_K_M").upper()
+            pick = next(
+                (f for f in detail.files if wanted in f.quantization.upper()),
+                next((f for f in detail.files if "Q4" in f.quantization.upper()), None),
+            )
+            if pick is None:
+                raise ColabBridgeError(f"Pick a file: {req.repo_id} has no Q4 version.")
+            return pick.filename, pick.size_bytes
+        if detail.safetensors_total_bytes:
+            return _SNAPSHOT, detail.safetensors_total_bytes
+        raise ColabBridgeError(f"{req.repo_id} has no GGUF or safetensors model files.")
+
     async def start_download_to_drive(self, req: DriveDownloadRequest) -> DownloadJob:
         """Create a persistent DownloadJob and spawn remote HF->Drive download."""
         _, drive_root = await self._drive_paths()
         repo_slug = req.repo_id.replace("/", "--")
         target_dir = posixpath.join(drive_root, repo_slug)
-        resolved_filename = req.filename
-        total_bytes = 0
-
-        if not resolved_filename and req.engine_hint == "llama.cpp":
-            try:
-                detail = await hf_hub.get_repo_detail(req.repo_id)
-                if req.quantization:
-                    match = next(
-                        (
-                            f
-                            for f in detail.files
-                            if req.quantization.upper() in f.quantization.upper()
-                        ),
-                        None,
-                    )
-                    if match:
-                        resolved_filename = match.filename
-                        total_bytes = match.size_bytes
-                if not resolved_filename and detail.files:
-                    pick = next(
-                        (f for f in detail.files if "Q4" in f.quantization),
-                        detail.files[0],
-                    )
-                    resolved_filename = pick.filename
-                    total_bytes = pick.size_bytes
-            except Exception as exc:
-                logger.warning("Could not pre-resolve HF file size for %s: %s", req.repo_id, exc)
-        elif resolved_filename:
-            try:
-                detail = await hf_hub.get_repo_detail(req.repo_id)
-                match = next((f for f in detail.files if f.filename == resolved_filename), None)
-                if match:
-                    total_bytes = match.size_bytes
-            except Exception:
-                pass
-
-        if not resolved_filename:
-            resolved_filename = "snapshot" if req.engine_hint == "vllm" else "model.gguf"
+        resolved_filename, total_bytes = await self._resolve_file(req)
 
         target_path = (
             target_dir
-            if resolved_filename == "snapshot"
+            if resolved_filename == _SNAPSHOT
             else posixpath.join(target_dir, resolved_filename)
         )
         now = utc_now_iso()
@@ -280,6 +281,7 @@ print("DRIVE_SCAN_JSON=" + json.dumps(items))
             id=uuid.uuid4().hex[:16],
             repo_id=req.repo_id,
             filename=resolved_filename,
+            mmproj_filename=req.mmproj_filename,
             target_drive_path=target_path,
             engine_hint=req.engine_hint,
             session_name=req.session_name or (_CPU_DL_SESSION if req.use_cheap_cpu_vm else "auto"),
@@ -289,7 +291,7 @@ print("DRIVE_SCAN_JSON=" + json.dumps(items))
             downloaded_bytes=0,
             total_bytes=total_bytes,
             speed_mbps=0.0,
-            message="Queued for Google Drive download",
+            message="Waiting to start",
             created_at=now,
             updated_at=now,
         )
@@ -307,329 +309,167 @@ print("DRIVE_SCAN_JSON=" + json.dumps(items))
             event_bus.publish("download_progress", updated.model_dump())
         return updated
 
+    async def _pick_download_vm(self, job_id: str, req: DriveDownloadRequest) -> tuple[str, bool]:
+        """Return the VM to download on and whether we may stop it afterwards."""
+        listed = await colab_bridge.list_sessions()
+        usable = [s for s in listed.sessions if not s.is_orphan]
+        if req.session_name:
+            if not any(s.name == req.session_name for s in usable):
+                raise ColabBridgeError(f"Colab VM '{req.session_name}' was not found.")
+            return req.session_name, req.session_name == _CPU_DL_SESSION
+        # Reusing a running VM costs nothing extra; a separate CPU VM keeps GPU hours for chat.
+        wanted = [s for s in usable if s.name == _CPU_DL_SESSION] or (
+            [] if req.use_cheap_cpu_vm else usable
+        )
+        if wanted:
+            return wanted[0].name, wanted[0].name == _CPU_DL_SESSION
+        await self._update_and_emit(
+            job_id, status="provisioning", message="Starting a CPU VM for the download"
+        )
+        created = await colab_bridge.allocate_session(name=_CPU_DL_SESSION, gpu="CPU")
+        return created.name, True
+
     async def _run_download_job(self, job_id: str, req: DriveDownloadRequest) -> None:
         session_name: str | None = None
-        used_cpu_vm = False
+        temporary_vm = False
         try:
-            if req.session_name:
-                session_name = req.session_name
-                listed = await colab_bridge.list_sessions()
-                match = next((s for s in listed.sessions if s.name == session_name), None)
-                if match is None:
-                    raise ColabBridgeError(f"Requested session '{session_name}' not found.")
-                used_cpu_vm = match.accelerator == "CPU"
-            else:
-                listed = await colab_bridge.list_sessions()
-                if req.use_cheap_cpu_vm:
-                    cpu_sess = next(
-                        (s for s in listed.sessions if s.name == _CPU_DL_SESSION),
-                        None,
-                    )
-                    if cpu_sess is None:
-                        await self._update_and_emit(
-                            job_id,
-                            status="provisioning",
-                            message="Allocating cheap Colab CPU VM (~0.10 CU/hr)...",
-                        )
-                        cpu_sess = await colab_bridge.create_session(
-                            name=_CPU_DL_SESSION, gpu="CPU", high_mem=False
-                        )
-                    session_name = cpu_sess.name
-                    used_cpu_vm = True
-                elif listed.sessions:
-                    session_name = listed.sessions[0].name
-                    used_cpu_vm = listed.sessions[0].accelerator == "CPU"
-                else:
-                    await self._update_and_emit(
-                        job_id,
-                        status="provisioning",
-                        message="Allocating Colab CPU VM for download...",
-                    )
-                    created = await colab_bridge.create_session(name=_CPU_DL_SESSION, gpu="CPU")
-                    session_name = created.name
-                    used_cpu_vm = True
-
-            await self._update_and_emit(
-                job_id,
-                session_name=session_name,
-                used_cpu_vm=used_cpu_vm,
-                status="mounting_drive",
-                message=f"Mounting Google Drive on '{session_name}'...",
-            )
-
-            mount_res = await colab_bridge.mount_drive(session_name, path=settings.drive_mount_path)
-            if mount_res.status == "consent_required":
+            async with self._vm_lock:
+                session_name, temporary_vm = await self._pick_download_vm(job_id, req)
                 await self._update_and_emit(
                     job_id,
+                    session_name=session_name,
+                    used_cpu_vm=temporary_vm,
                     status="mounting_drive",
-                    message="Waiting for Google Drive 1-click consent in UI...",
+                    message="Connecting Google Drive",
                 )
-                mounted_ok = await colab_bridge.wait_for_mount_completion(
-                    session_name, timeout_sec=300.0
-                )
-                if not mounted_ok:
-                    raise ColabBridgeError("Google Drive mount consent was cancelled or timed out.")
-            elif mount_res.status == "error":
-                raise ColabBridgeError(mount_res.message)
-
-            if job_id in self._cancelled_jobs:
-                await self._update_and_emit(job_id, status="cancelled", message="Cancelled")
-                return
+                await self._ensure_mounted(session_name)
 
             job = await db.get_download_job(job_id)
-            assert job is not None
+            if job is None:
+                raise ColabBridgeError("The download record is missing.")
             _, drive_root = await self._drive_paths()
-            repo_slug = req.repo_id.replace("/", "--")
-            target_dir = posixpath.join(drive_root, repo_slug)
             hf_token = req.hf_token or await db.get_hf_token()
+            files = [] if job.filename == _SNAPSHOT else [job.filename]
+            if req.mmproj_filename:
+                files.append(req.mmproj_filename)
+            await self._update_and_emit(job_id, status="downloading", message="Downloading")
 
+            async def on_progress(event: dict[str, Any]) -> None:
+                fields: dict[str, Any] = {"speed_mbps": float(event.get("speed_mbps") or 0.0)}
+                if event.get("phase") == "saving":
+                    fields["message"] = "Copying to Google Drive"
+                else:
+                    fields |= {
+                        "message": "Downloading",
+                        "downloaded_bytes": int(event.get("done") or 0),
+                        "total_bytes": int(event.get("total") or 0),
+                        # 100 is reserved for "safely on Drive".
+                        "progress_pct": min(99.0, float(event.get("pct") or 0.0)),
+                    }
+                await self._update_and_emit(job_id, **fields)
+
+            result = await run_remote_job(
+                session_name,
+                download_script(
+                    req.repo_id,
+                    files,
+                    posixpath.join(drive_root, req.repo_id.replace("/", "--")),
+                    f"/content/collabchat_dl/{job_id}",
+                ),
+                on_progress,
+                env={"HF_TOKEN": hf_token} if hf_token else None,
+            )
+            try:
+                await self._scan(session_name)
+            except Exception as exc:
+                event_bus.add_log("warn", "drive", f"Model list not refreshed: {exc}")
+
+            message = "Saved to Google Drive"
+            if temporary_vm and not self._others_active(job_id):
+                await self._update_and_emit(
+                    job_id,
+                    status="finalizing",
+                    speed_mbps=0.0,
+                    message="Google Drive is finishing the upload",
+                )
+                if not await colab_bridge.flush_drive(session_name, timeout_sec=1800.0):
+                    # Stopping now could lose the file, so the VM stays up for Drive to finish.
+                    temporary_vm = False
+                    message = (
+                        f"Saved, but Drive has not confirmed the upload. VM '{session_name}' "
+                        "was left running; stop it once the file shows up in Drive."
+                    )
+            elif not temporary_vm:
+                message = "Saved. Drive finishes uploading in the background or when the VM stops."
             await self._update_and_emit(
                 job_id,
-                status="downloading",
-                message="Installing hf_transfer & starting download to Drive...",
+                status="completed",
+                downloaded_bytes=int(result.get("bytes") or 0),
+                total_bytes=int(result.get("bytes") or 0),
+                progress_pct=100.0,
+                speed_mbps=0.0,
+                message=message,
             )
-
-            # Determine if split GGUF shard pattern is needed
-            allow_patterns: list[str] | None = None
-            single_file = None if job.filename == "snapshot" else job.filename
-            if single_file:
-                split_m = _SPLIT_SHARD_RE.match(posixpath.basename(single_file))
-                if split_m:
-                    prefix = split_m.group(1)
-                    parent = posixpath.dirname(single_file)
-                    pat = f"{prefix}-*-of-*.gguf"
-                    allow_patterns = [posixpath.join(parent, pat) if parent else pat]
-
-            dl_script = f"""
-import json, os, subprocess, sys, threading, time
-os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
-try:
-    import huggingface_hub, hf_transfer
-except ImportError:
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "huggingface_hub", "hf_transfer"])
-from huggingface_hub import hf_hub_download, snapshot_download
-
-repo_id = {req.repo_id!r}
-target_dir = {target_dir!r}
-single_file = {single_file!r}
-mmproj_file = {req.mmproj_filename!r}
-allow_patterns = {allow_patterns!r}
-total_expected = {int(job.total_bytes)!r}
-token = {hf_token!r} or None
-
-os.makedirs(target_dir, exist_ok=True)
-stop_evt = threading.Event()
-start_t = time.monotonic()
-
-def dir_size(p):
-    total = 0
-    for r, _, fs in os.walk(p):
-        for fn in fs:
-            if fn.endswith(".lock"):
-                continue
-            try:
-                total += os.path.getsize(os.path.join(r, fn))
-            except OSError:
-                pass
-    return total
-
-def monitor():
-    prev_b = 0
-    prev_t = time.monotonic()
-    while not stop_evt.is_set():
-        cur_b = dir_size(target_dir)
-        now_t = time.monotonic()
-        dt = max(0.1, now_t - prev_t)
-        speed = max(0.0, (cur_b - prev_b) / (1024 * 1024) / dt)
-        pct = min(99.5, (cur_b / total_expected) * 100.0) if total_expected > 0 else 0.0
-        print(json.dumps({{
-            "type": "progress",
-            "downloaded": cur_b,
-            "total": total_expected,
-            "pct": round(pct, 1),
-            "speed_mbps": round(speed, 2),
-        }}), flush=True)
-        prev_b = cur_b
-        prev_t = now_t
-        stop_evt.wait(2.0)
-
-mon = threading.Thread(target=monitor, daemon=True)
-mon.start()
-try:
-    if allow_patterns:
-        snapshot_download(repo_id=repo_id, local_dir=target_dir, allow_patterns=allow_patterns, token=token)
-    elif single_file:
-        hf_hub_download(repo_id=repo_id, filename=single_file, local_dir=target_dir, token=token)
-    else:
-        snapshot_download(repo_id=repo_id, local_dir=target_dir, token=token)
-    if mmproj_file:
-        hf_hub_download(repo_id=repo_id, filename=mmproj_file, local_dir=target_dir, token=token)
-    final_b = dir_size(target_dir)
-    print(json.dumps({{"type": "done", "downloaded": final_b}}), flush=True)
-except Exception as exc:
-    print(json.dumps({{"type": "error", "error": str(exc)}}), flush=True)
-    raise
-finally:
-    stop_evt.set()
-    mon.join(timeout=2.0)
-"""
-            script_path = f"/tmp/dl_{job_id}.py"
-            log_path = f"/tmp/dl_{job_id}.log"
-            pid_path = f"/tmp/dl_{job_id}.pid"
-            launch_py = (
-                "import pathlib, subprocess\n"
-                f"pathlib.Path({script_path!r}).write_text({dl_script!r})\n"
-                f"cmd = 'nohup python3 -u {script_path} > {log_path} 2>&1 < /dev/null & echo $! > {pid_path}'\n"
-                "subprocess.check_call(['bash', '-lc', cmd])\n"
-            )
-            _, stderr, ok = await colab_bridge.execute_code(session_name, launch_py, timeout=30.0)
-            if not ok:
-                raise ColabBridgeError(f"Failed starting remote download: {stderr}")
-
-            # Poll remote download progress until done, failed, or cancelled
-            offset = 0
-            while True:
-                if job_id in self._cancelled_jobs:
-                    kill_py = (
-                        "import os, signal\n"
-                        f"p = {pid_path!r}\n"
-                        "if os.path.exists(p):\n"
-                        "    try: os.kill(int(open(p).read().strip()), signal.SIGTERM)\n"
-                        "    except Exception: pass\n"
-                    )
-                    with contextlib.suppress(Exception):
-                        await colab_bridge.execute_code(session_name, kill_py, timeout=15.0)
-                    await self._update_and_emit(
-                        job_id, status="cancelled", message="Download cancelled by user."
-                    )
-                    return
-
-                poll_py = f"""
-import json, os
-alive = False
-if os.path.exists({pid_path!r}):
-    pid = open({pid_path!r}).read().strip()
-    alive = bool(pid and os.path.exists(f"/proc/{{pid}}"))
-chunk = ""
-new_off = {offset}
-if os.path.exists({log_path!r}):
-    with open({log_path!r}, "r", errors="replace") as f:
-        f.seek({offset})
-        chunk = f.read(32768)
-        new_off = f.tell()
-print(json.dumps({{"alive": alive, "offset": new_off, "chunk": chunk}}))
-"""
-                p_out, _, p_ok = await colab_bridge.execute_code(
-                    session_name, poll_py, timeout=20.0
-                )
-                if p_ok and p_out.strip():
-                    info = json.loads(p_out.strip().splitlines()[-1])
-                    offset = int(info.get("offset", offset))
-                    chunk = str(info.get("chunk", ""))
-                    done_seen = False
-                    error_seen: str | None = None
-
-                    for line in chunk.splitlines():
-                        line = line.strip()
-                        if not line.startswith("{"):
-                            continue
-                        try:
-                            ev = json.loads(line)
-                        except ValueError:
-                            continue
-                        ev_type = ev.get("type")
-                        if ev_type == "progress":
-                            dl_b = int(ev.get("downloaded") or 0)
-                            tot_b = int(ev.get("total") or 0)
-                            pct = float(ev.get("pct") or 0.0)
-                            spd = float(ev.get("speed_mbps") or 0.0)
-                            await self._update_and_emit(
-                                job_id,
-                                status="downloading",
-                                downloaded_bytes=dl_b,
-                                total_bytes=tot_b,
-                                progress_pct=pct,
-                                speed_mbps=spd,
-                                message=f"Downloading to Drive ({pct:.1f}% · {spd:.1f} MB/s)",
-                            )
-                        elif ev_type == "done":
-                            done_seen = True
-                            dl_b = int(ev.get("downloaded") or 0)
-                            await self._update_and_emit(
-                                job_id,
-                                status="completed",
-                                downloaded_bytes=dl_b,
-                                total_bytes=max(dl_b, job.total_bytes),
-                                progress_pct=100.0,
-                                speed_mbps=0.0,
-                                message="Saved permanently to Google Drive.",
-                            )
-                        elif ev_type == "error":
-                            error_seen = str(ev.get("error") or "Unknown download error")
-
-                    if error_seen:
-                        raise ColabBridgeError(error_seen)
-                    if done_seen:
-                        break
-                    if not info.get("alive", False):
-                        raise ColabBridgeError(
-                            f"Download worker exited prematurely:\n{chunk[-1000:]}"
-                        )
-
-                await asyncio.sleep(2.5)
-
-            with contextlib.suppress(Exception):
-                await self.sync_from_drive(session_name)
-
         except asyncio.CancelledError:
-            await self._update_and_emit(job_id, status="cancelled", message="Cancelled.")
+            if session_name:
+                await colab_bridge.cancel_session_consents(session_name)
+            await self._update_and_emit(
+                job_id, status="cancelled", speed_mbps=0.0, message="Cancelled"
+            )
         except Exception as exc:
             logger.exception("Download job %s failed", job_id)
             await self._update_and_emit(
-                job_id,
-                status="failed",
-                error=str(exc),
-                message="Download failed",
+                job_id, status="failed", speed_mbps=0.0, error=str(exc), message="Download failed"
             )
             event_bus.add_log("error", "drive", f"Download {req.repo_id} failed: {exc}")
         finally:
-            self._cancelled_jobs.discard(job_id)
-            if used_cpu_vm and req.auto_stop_cpu_vm and session_name:
-                other_active = any(
-                    jid != job_id and not t.done() for jid, t in self._download_tasks.items()
+            if temporary_vm and req.auto_stop_cpu_vm and session_name:
+                await self._stop_download_vm(job_id, session_name)
+
+    def _others_active(self, job_id: str) -> bool:
+        return any(jid != job_id and not t.done() for jid, t in self._download_tasks.items())
+
+    async def _stop_download_vm(self, job_id: str, session_name: str) -> None:
+        async with self._vm_lock:
+            # Checked under the lock so a download that is just starting keeps its VM.
+            if self._others_active(job_id):
+                return
+            try:
+                await colab_bridge.stop_session(session_name)
+            except Exception as exc:
+                event_bus.add_log(
+                    "error", "drive", f"VM '{session_name}' may still be running: {exc}"
                 )
-                if not other_active:
-                    with contextlib.suppress(Exception):
-                        await colab_bridge.stop_session(session_name)
-                        event_bus.add_log(
-                            "info",
-                            "drive",
-                            f"Auto-stopped temporary CPU download VM '{session_name}' (0 CU waste).",
-                        )
 
     async def cancel_download(self, job_id: str) -> DownloadJob | None:
-        job = await db.get_download_job(job_id)
-        if job is None:
-            return None
-        self._cancelled_jobs.add(job_id)
-        if job.status in ("queued", "provisioning", "mounting_drive"):
-            return await self._update_and_emit(
-                job_id, status="cancelled", message="Cancelled by user."
-            )
-        return job
+        """Cancel a download; the job reports `cancelled` once the VM work has stopped."""
+        task = self._download_tasks.get(job_id)
+        if task is not None and not task.done() and not task.cancelling():
+            task.cancel()
+            await self._update_and_emit(job_id, message="Cancelling")
+        return await db.get_download_job(job_id)
 
-    async def delete_model(self, model_id: str, delete_from_drive: bool = True) -> bool:
+    async def cancel_all(self) -> None:
+        """Cancel every download and wait until each has cleaned up."""
+        tasks = [t for t in self._download_tasks.values() if not t.done()]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def delete_model(
+        self, model_id: str, delete_from_drive: bool = True, allow_temp_vm: bool = False
+    ) -> bool:
+        """Forget a model and, by default, delete its files (every shard) from Drive."""
         model = await db.get_drive_model(model_id)
         if model is None:
             return False
 
         if delete_from_drive:
-            target_session = await self._pick_mounted_session()
             py_rm = f"""
 import glob, os, re, shutil
 p = {model.drive_path!r}
 if os.path.isdir(p):
-    shutil.rmtree(p, ignore_errors=True)
+    shutil.rmtree(p)
 elif os.path.exists(p):
     m = re.match(r"^(.+)-(\\d{{5}})-of-(\\d{{5}})\\.gguf$", os.path.basename(p), re.I)
     if m:
@@ -639,7 +479,8 @@ elif os.path.exists(p):
     else:
         os.remove(p)
 """
-            _, stderr, ok = await colab_bridge.execute_code(target_session, py_rm, timeout=30.0)
+            async with self._drive_vm(None, allow_temp_vm) as target:
+                _, stderr, ok = await colab_bridge.execute_code(target, py_rm, timeout=60.0)
             if not ok:
                 raise ColabBridgeError(f"Failed deleting Drive files: {stderr}")
 

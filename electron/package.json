@@ -1,13 +1,15 @@
 {
   "name": "collabchat-desktop",
+  "productName": "CollabChat",
   "version": "0.1.0",
   "private": true,
-  "description": "CollabChat Electron Desktop Shell for macOS",
+  "description": "Chat with open models on your own Google Colab GPUs",
+  "author": "nauvalrajwaa",
   "main": "main.cjs",
   "scripts": {
     "dev": "COLLABCHAT_DEV=1 electron .",
     "start": "electron .",
-    "build:mac": "electron-builder --mac"
+    "test": "node --test backend.test.cjs"
   },
   "devDependencies": {
     "electron": "^34.2.0",
@@ -15,35 +17,31 @@
   },
   "build": {
     "appId": "com.nauvalrajwaa.collabchat",
-    "productName": "CollabChat",
     "directories": {
-      "output": "release"
+      "output": "release",
+      "buildResources": "assets"
     },
     "files": [
       "main.cjs",
+      "backend.cjs",
       "preload.cjs",
-      "assets/**/*",
-      {
-        "from": "../frontend/dist",
-        "to": "renderer",
-        "filter": ["**/*"]
-      }
+      { "from": "../frontend/dist", "to": "renderer" }
     ],
     "extraResources": [
+      { "from": "${env.COLLABCHAT_PYTHON_RUNTIME}", "to": "python" },
       {
-        "from": "../backend",
-        "to": "backend",
-        "filter": [
-          "pyproject.toml",
-          "uv.lock",
-          "collabchat_backend/**/*"
-        ]
+        "from": "../backend/collabchat_backend",
+        "to": "backend/collabchat_backend",
+        "filter": ["**/*.py"]
       }
     ],
+    "electronDist": "node_modules/electron/dist",
+    "electronLanguages": ["en"],
     "mac": {
       "category": "public.app-category.developer-tools",
-      "target": ["dir", "dmg"],
-      "darkModeSupport": true
+      "icon": "assets/icon.icns",
+      "identity": null,
+      "target": ["dir"]
     }
   }
 }

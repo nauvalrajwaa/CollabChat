@@ -25,8 +25,19 @@ from collabchat_backend.schemas import (
 
 logger = logging.getLogger(__name__)
 
+# Image, video, speech and embedding models are published as GGUF too, but cannot chat.
+_CHAT_PIPELINES = {
+    None,
+    "text-generation",
+    "image-text-to-text",
+    "any-to-any",
+    "text2text-generation",
+}
+_EXPAND = ("downloads", "likes", "tags", "pipeline_tag", "gguf", "safetensors")
 _HF_API_BASE = "https://huggingface.co/api"
 _PARAMS_B_RE = re.compile(r"(\d+(?:\.\d+)?)\s*[bB]\b")
+# Speculative-decoding heads and calibration data: GGUF files that are not models by themselves.
+_HELPER_RE = re.compile(r"(^|/)(mtp/|(mtp|dflash|draft|eagle\d*|imatrix)[-_.])")
 _SPLIT_SHARD_RE = re.compile(
     r"^(?P<prefix>.+)-(?P<idx>\d{5})-of-(?P<total>\d{5})\.gguf$", re.IGNORECASE
 )
@@ -46,7 +57,7 @@ def aggregate_gguf_files(
         if lower_name.endswith(".safetensors"):
             safetensors_total_bytes += size_bytes
             continue
-        if not lower_name.endswith(".gguf"):
+        if not lower_name.endswith(".gguf") or _HELPER_RE.search(lower_name):
             continue
 
         is_mmproj = "mmproj" in lower_name
@@ -195,6 +206,47 @@ def _filter_curated(q: str, filter_tag: str, gpu: GpuTier, limit: int) -> list[H
     return filtered[:limit]
 
 
+def _is_chat_model(item: dict[str, Any], tag: str) -> bool:
+    if item.get("pipeline_tag") not in _CHAT_PIPELINES or not item.get("id"):
+        return False
+    # Only language models carry a context length in their GGUF header.
+    return tag == "vllm" or bool((item.get("gguf") or {}).get("context_length"))
+
+
+def _summary_from_listing(item: dict[str, Any]) -> HubModelSummary:
+    repo_id = str(item["id"])
+    author, _, short_name = repo_id.partition("/")
+    tags = [str(t) for t in (item.get("tags") or [])]
+    gguf = item.get("gguf") or {}
+    tensors = item.get("safetensors") or {}
+    is_unsloth, _, supports_reasoning, supports_vision, _ = _infer_flags(repo_id, tags)
+    total_params = gguf.get("total") or tensors.get("total")
+    params_b = round(total_params / 1e9, 1) if total_params else _extract_params_b(repo_id)
+    est_gb = (
+        round(tensors["totalFileSize"] / 1e9, 1)
+        if not gguf and tensors.get("totalFileSize")
+        else _approx_size_gb(params_b, tags, repo_id)
+    )
+    return HubModelSummary(
+        repo_id=repo_id,
+        name=short_name or repo_id,
+        author=author,
+        tags=tags[:10],
+        downloads=int(item.get("downloads") or 0),
+        likes=int(item.get("likes") or 0),
+        params_b=params_b,
+        context_length=gguf.get("context_length"),
+        is_unsloth=is_unsloth,
+        is_gguf=bool(gguf),
+        supports_reasoning=supports_reasoning,
+        supports_vision=supports_vision or item.get("pipeline_tag") == "image-text-to-text",
+        recommended_engine="llama.cpp" if gguf else "vllm",
+        default_quant="Q4_K_M" if gguf else extract_quantization(repo_id),
+        est_size_gb=est_gb,
+        fit_by_gpu=build_fit_matrix(est_gb),
+    )
+
+
 class HfHubClient:
     """Async Hugging Face Hub discovery and file/quantization metadata resolver."""
 
@@ -215,31 +267,24 @@ class HfHubClient:
         limit: int = 24,
     ) -> list[HubModelSummary]:
         """Search Hugging Face models with curated fallback when offline or rate-limited."""
-        if not q.strip() and filter_tag.lower() in ("all", "unsloth"):
-            return _filter_curated(q, filter_tag, gpu, limit)
-
+        query = q.strip()
+        tag = filter_tag.strip().lower()
         params: dict[str, Any] = {
-            "sort": "downloads",
+            "sort": "downloads" if query else "trendingScore",
             "direction": "-1",
-            "limit": min(max(limit, 1), 60),
+            # Over-fetch, because models that cannot chat are dropped below.
+            "limit": min(limit * 2, 100),
+            "expand[]": list(_EXPAND),
+            "filter": "safetensors" if tag == "vllm" else "gguf",
         }
-        search_terms: list[str] = []
-        if q.strip():
-            search_terms.append(q.strip())
-        tag_lower = filter_tag.strip().lower()
-        if tag_lower == "unsloth":
-            params["author"] = "unsloth"
-        elif tag_lower == "gguf":
-            params["filter"] = "gguf"
-        elif tag_lower == "vllm":
-            search_terms.append("FP8 OR AWQ")
-        elif tag_lower == "vision":
+        if query:
+            params["search"] = query
+        if tag == "vision":
             params["pipeline_tag"] = "image-text-to-text"
-        elif tag_lower == "reasoning":
-            search_terms.append("R1 OR Qwen3 OR thinking")
-
-        if search_terms:
-            params["search"] = " ".join(search_terms)
+        elif tag == "vllm":
+            params["pipeline_tag"] = "text-generation"
+        if tag == "unsloth" or (tag == "all" and not query):
+            params["author"] = "unsloth"
 
         try:
             headers = await self._auth_headers()
@@ -247,49 +292,11 @@ class HfHubClient:
                 resp = await client.get(f"{_HF_API_BASE}/models", params=params)
                 resp.raise_for_status()
                 raw_items = resp.json()
-        except Exception as exc:
+        except (httpx.HTTPError, ValueError) as exc:
             logger.warning("HF Hub search failed (%s); falling back to curated list.", exc)
             return _filter_curated(q, filter_tag, gpu, limit)
 
-        if not isinstance(raw_items, list):
-            return _filter_curated(q, filter_tag, gpu, limit)
-
-        results: list[HubModelSummary] = []
-        for item in raw_items:
-            repo_id = str(item.get("id") or item.get("modelId") or "")
-            if not repo_id:
-                continue
-            author, _, short_name = repo_id.partition("/")
-            tags = [str(t) for t in (item.get("tags") or [])]
-            is_unsloth, is_gguf, supports_reasoning, supports_vision, rec_engine = _infer_flags(
-                repo_id, tags
-            )
-            params_b = _extract_params_b(repo_id)
-            est_gb = _approx_size_gb(params_b, tags, repo_id)
-            results.append(
-                HubModelSummary(
-                    repo_id=repo_id,
-                    name=short_name or repo_id,
-                    author=author or "community",
-                    description=f"Hugging Face repository {repo_id}",
-                    tags=tags[:10],
-                    categories=[t for t in (tag_lower,) if t and t != "all"],
-                    downloads=int(item.get("downloads") or 0),
-                    likes=int(item.get("likes") or 0),
-                    params_b=params_b,
-                    is_unsloth=is_unsloth,
-                    is_gguf=is_gguf,
-                    supports_reasoning=supports_reasoning,
-                    supports_vision=supports_vision,
-                    recommended_engine=rec_engine,
-                    default_quant=extract_quantization(repo_id) if not is_gguf else "Q4_K_M",
-                    est_size_gb=est_gb,
-                    fit_by_gpu=build_fit_matrix(est_gb),
-                )
-            )
-
-        if not results:
-            return _filter_curated(q, filter_tag, gpu, limit)
+        results = [_summary_from_listing(item) for item in raw_items if _is_chat_model(item, tag)]
         return results[:limit]
 
     async def get_repo_detail(self, repo_id: str) -> HubRepoDetail:
@@ -341,7 +348,12 @@ class HfHubClient:
         if mmproj_files:
             supports_vision = True
 
-        params_b = _extract_params_b(repo_id)
+        gguf_meta = model_data.get("gguf") or {}
+        params_b = (
+            round(gguf_meta["total"] / 1e9, 1)
+            if gguf_meta.get("total")
+            else _extract_params_b(repo_id)
+        )
         default_opt = next(
             (f for f in gguf_files if "Q4" in f.quantization or "UD-Q4" in f.quantization),
             gguf_files[0] if gguf_files else None,
@@ -363,11 +375,11 @@ class HfHubClient:
             repo_id=repo_id,
             name=short_name or repo_id,
             author=author or "community",
-            description=f"Hugging Face repository {repo_id}",
             tags=tags[:12],
             downloads=int(model_data.get("downloads") or 0),
             likes=int(model_data.get("likes") or 0),
             params_b=params_b,
+            context_length=gguf_meta.get("context_length"),
             is_unsloth=is_unsloth,
             is_gguf=is_gguf,
             supports_reasoning=supports_reasoning,

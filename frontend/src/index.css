@@ -1,87 +1,86 @@
 @import "tailwindcss";
 @import "katex/dist/katex.min.css";
 
+/* Neutral graphite like native macOS tools. Color is reserved for meaning:
+   accent = the action to take, ok = running/fits, warn/bad = needs attention. */
 :root {
-  --color-primary: #1E293B;
-  --color-on-primary: #FFFFFF;
-  --color-secondary: #334155;
-  --color-on-secondary: #FFFFFF;
-  --color-accent: #22C55E;
-  --color-accent-hover: #16A34A;
-  --color-on-accent: #0F172A;
-  --color-background: #0F172A;
-  --color-surface-elevated: #141D30;
-  --color-foreground: #F8FAFC;
-  --color-card: #1B2336;
-  --color-card-foreground: #F8FAFC;
-  --color-muted: #272F42;
-  --color-muted-foreground: #94A3B8;
-  --color-border: #334155;
-  --color-border-strong: #475569;
-  --color-destructive: #EF4444;
-  --color-on-destructive: #FFFFFF;
-  --color-ring: #22C55E;
+  color-scheme: dark;
+  --bg: #1c1c1e;
+  --sidebar: #161618;
+  --card: #242427;
+  --hover: #2f2f33;
+  --line: #323237;
+  --line-strong: #48484f;
+  --fg: #ededf0;
+  --dim: #a0a0a9;
+  --accent: #3b7ff5;
+  --accent-hover: #5291fa;
+  --on-accent: #ffffff;
+  --link: #7aaefb;
+  --ok: #3fbf6f;
+  --warn: #e0a33a;
+  --bad: #f0635c;
+  --shadow: 0 16px 48px rgba(0, 0, 0, 0.5);
 
-  --font-heading: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
-  --font-body: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-
-  --space-xs: 2px;
-  --space-sm: 4px;
-  --space-md: 8px;
-  --space-lg: 12px;
-  --space-xl: 16px;
-  --space-2xl: 24px;
-  --space-3xl: 32px;
-
-  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.2);
-  --shadow-md: 0 4px 10px rgba(0, 0, 0, 0.28);
-  --shadow-lg: 0 12px 24px rgba(0, 0, 0, 0.36);
-
-  --hljs-bg: #0B1120;
-  --hljs-fg: #E2E8F0;
-  --hljs-comment: #64748B;
-  --hljs-keyword: #C084FC;
-  --hljs-string: #4ADE80;
-  --hljs-number: #FBBF24;
-  --hljs-title: #38BDF8;
-  --hljs-attr: #93C5FD;
-  --hljs-built-in: #F472B6;
+  --hljs-bg: #151517;
+  --hljs-fg: #dcdce2;
+  --hljs-comment: #85858f;
+  --hljs-keyword: #c792ea;
+  --hljs-string: #a5d6a0;
+  --hljs-number: #f0b377;
+  --hljs-title: #82b1ff;
+  --hljs-attr: #9ecbff;
+  --hljs-built-in: #f29bb7;
 }
 
 .theme-light {
-  --color-primary: #E2E8F0;
-  --color-on-primary: #0F172A;
-  --color-secondary: #CBD5E1;
-  --color-on-secondary: #0F172A;
-  --color-accent: #16A34A;
-  --color-accent-hover: #15803D;
-  --color-on-accent: #FFFFFF;
-  --color-background: #F8FAFC;
-  --color-surface-elevated: #F1F5F9;
-  --color-foreground: #0F172A;
-  --color-card: #FFFFFF;
-  --color-card-foreground: #0F172A;
-  --color-muted: #E2E8F0;
-  --color-muted-foreground: #475569;
-  --color-border: #CBD5E1;
-  --color-border-strong: #94A3B8;
-  --color-destructive: #DC2626;
-  --color-on-destructive: #FFFFFF;
-  --color-ring: #16A34A;
+  color-scheme: light;
+  --bg: #ffffff;
+  --sidebar: #f3f3f5;
+  --card: #f8f8fa;
+  --hover: #e9e9ed;
+  --line: #dedee3;
+  --line-strong: #bdbdc6;
+  --fg: #1d1d1f;
+  --dim: #62626b;
+  --accent: #1f68e6;
+  --accent-hover: #1557c7;
+  --on-accent: #ffffff;
+  --link: #1a5fd4;
+  --ok: #1c7f41;
+  --warn: #9a6200;
+  --bad: #c9302c;
+  --shadow: 0 16px 48px rgba(0, 0, 0, 0.18);
 
-  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.06);
-  --shadow-md: 0 4px 10px rgba(15, 23, 42, 0.08);
-  --shadow-lg: 0 12px 24px rgba(15, 23, 42, 0.12);
+  --hljs-bg: #f3f3f5;
+  --hljs-fg: #1d1d1f;
+  --hljs-comment: #6a6a73;
+  --hljs-keyword: #8030b0;
+  --hljs-string: #1d7a35;
+  --hljs-number: #a35200;
+  --hljs-title: #1a5fd4;
+  --hljs-attr: #27568f;
+  --hljs-built-in: #b02a5b;
+}
 
-  --hljs-bg: #F1F5F9;
-  --hljs-fg: #0F172A;
-  --hljs-comment: #64748B;
-  --hljs-keyword: #7E22CE;
-  --hljs-string: #15803D;
-  --hljs-number: #B45309;
-  --hljs-title: #0369A1;
-  --hljs-attr: #1D4ED8;
-  --hljs-built-in: #BE185D;
+@theme inline {
+  --color-bg: var(--bg);
+  --color-sidebar: var(--sidebar);
+  --color-card: var(--card);
+  --color-hover: var(--hover);
+  --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
+  --color-fg: var(--fg);
+  --color-dim: var(--dim);
+  --color-accent: var(--accent);
+  --color-accent-hover: var(--accent-hover);
+  --color-on-accent: var(--on-accent);
+  --color-link: var(--link);
+  --color-ok: var(--ok);
+  --color-warn: var(--warn);
+  --color-bad: var(--bad);
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, monospace;
 }
 
 @layer base {
@@ -91,11 +90,18 @@
     height: 100%;
     margin: 0;
     padding: 0;
-    background-color: var(--color-background);
-    color: var(--color-foreground);
-    font-family: var(--font-body);
+    background-color: var(--bg);
+    color: var(--fg);
+    font-family: var(--font-sans);
     -webkit-font-smoothing: antialiased;
-    -moz-osx-font-smoothing: grayscale;
+    /* An app shell, not a page: only content is selectable. */
+    user-select: none;
+    overflow: hidden;
+  }
+
+  /* On body, not html: rem units must keep their size. */
+  body {
+    font-size: 13px;
   }
 
   button,
@@ -110,15 +116,23 @@
     cursor: not-allowed;
   }
 
+  p,
+  code,
+  pre,
+  td,
+  .selectable,
+  .markdown-body {
+    user-select: text;
+  }
+
   *:focus-visible {
-    outline: 2px solid var(--color-ring);
+    outline: 2px solid var(--accent);
     outline-offset: 2px;
   }
 }
 
-.font-mono-tech {
-  font-family: var(--font-heading);
-  font-variant-numeric: tabular-nums;
+.markdown-body {
+  overflow-wrap: anywhere;
 }
 
 /* Electron macOS frameless window drag regions */
@@ -141,25 +155,25 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: var(--color-border);
+  background: var(--line);
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: var(--color-border-strong);
+  background: var(--line-strong);
 }
 
 /* Markdown & highlight.js code syntax tokens */
 .markdown-body pre {
   background: var(--hljs-bg);
   color: var(--hljs-fg);
-  font-family: var(--font-heading);
+  font-family: var(--font-mono);
   margin: 0;
   overflow-x: auto;
 }
 
 .markdown-body code {
-  font-family: var(--font-heading);
+  font-family: var(--font-mono);
 }
 
 .hljs {

@@ -4,7 +4,9 @@ import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import rehypeKatex from "rehype-katex";
 import rehypeHighlight from "rehype-highlight";
-import { Brain, Check, ChevronDown, ChevronRight, Copy } from "lucide-react";
+import { ChevronRight } from "lucide-react";
+import { openExternal } from "../lib/format";
+import { CopyButton } from "./ui";
 
 interface MarkdownMessageProps {
   content: string;
@@ -18,14 +20,13 @@ interface CodeBlockProps {
 }
 
 const CodeBlock: React.FC<CodeBlockProps> = ({ className, children }) => {
-  const [copied, setCopied] = useState(false);
   const match = /language-(\w+)/.exec(className || "");
   const lang = match ? match[1] : "text";
   const isInline = !className && typeof children === "string" && !children.includes("\n");
 
   if (isInline) {
     return (
-      <code className="px-1.5 py-0.5 rounded text-[0.85em] font-mono-tech bg-[var(--color-muted)] text-emerald-300">
+      <code className="rounded bg-hover px-1.5 py-0.5 text-[0.9em]">
         {children}
       </code>
     );
@@ -40,49 +41,13 @@ const CodeBlock: React.FC<CodeBlockProps> = ({ className, children }) => {
     return "";
   };
 
-  const handleCopy = async () => {
-    const raw = extractText(children).replace(/\n$/, "");
-    await navigator.clipboard.writeText(raw);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1800);
-  };
-
   return (
-    <div
-      className="my-3 rounded-lg border overflow-hidden"
-      style={{
-        borderColor: "var(--color-border)",
-        backgroundColor: "var(--hljs-bg)",
-      }}
-    >
-      <div
-        className="flex items-center justify-between px-3 py-1.5 border-b text-[11px] font-mono-tech"
-        style={{
-          borderColor: "var(--color-border)",
-          backgroundColor: "var(--color-muted)",
-          color: "var(--color-muted-foreground)",
-        }}
-      >
-        <span className="uppercase tracking-wider">{lang}</span>
-        <button
-          type="button"
-          onClick={handleCopy}
-          className="flex items-center gap-1 px-2 py-0.5 rounded hover:bg-[var(--color-card)] hover:text-[var(--color-foreground)] transition-colors duration-150 cursor-pointer"
-        >
-          {copied ? (
-            <>
-              <Check className="w-3 h-3 text-emerald-400" />
-              <span className="text-emerald-400">Copied</span>
-            </>
-          ) : (
-            <>
-              <Copy className="w-3 h-3" />
-              <span>Copy code</span>
-            </>
-          )}
-        </button>
+    <div className="my-3 overflow-hidden rounded-lg border border-line" style={{ backgroundColor: "var(--hljs-bg)" }}>
+      <div className="flex h-8 items-center justify-between border-b border-line pl-3.5 pr-1 text-xs text-dim">
+        {lang}
+        <CopyButton text={extractText(children).replace(/\n$/, "")} label="Copy code" />
       </div>
-      <pre className="p-3.5 text-xs leading-relaxed overflow-x-auto">
+      <pre className="p-3.5 text-xs leading-relaxed">
         <code className={className}>{children}</code>
       </pre>
     </div>
@@ -95,65 +60,55 @@ export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({
   isStreaming = false,
 }) => {
   const hasReasoning = Boolean(reasoning && reasoning.trim().length > 0);
-  const [expanded, setExpanded] = useState<boolean>(Boolean(isStreaming && !content));
-
-  const isOpen = expanded || (isStreaming && hasReasoning && !content);
+  const thinking = isStreaming && hasReasoning && !content;
+  // Follows the model until the user opens or closes it.
+  const [override, setOverride] = useState<boolean | null>(null);
+  const isOpen = override ?? thinking;
 
   return (
     <div className="space-y-2.5 text-sm leading-relaxed">
       {hasReasoning && (
-        <div
-          className="rounded-lg border overflow-hidden transition-colors duration-150"
-          style={{
-            borderColor: "var(--color-border)",
-            backgroundColor: "var(--color-background)",
-          }}
-        >
+        <div>
           <button
             type="button"
-            onClick={() => setExpanded((v) => !v)}
-            className="w-full flex items-center justify-between px-3 py-2 text-xs font-medium text-[var(--color-muted-foreground)] hover:text-[var(--color-foreground)] hover:bg-[var(--color-muted)]/40 transition-colors duration-150 cursor-pointer"
+            aria-expanded={isOpen}
+            onClick={() => setOverride(!isOpen)}
+            className="flex items-center gap-1 text-[13px] text-dim hover:text-fg"
           >
-            <div className="flex items-center gap-2">
-              <Brain
-                className={`w-3.5 h-3.5 ${
-                  isStreaming && !content
-                    ? "text-emerald-400 animate-pulse"
-                    : "text-emerald-400"
-                }`}
-              />
-              <span className="font-mono-tech">
-                {isStreaming && !content
-                  ? "Thinking..."
-                  : "Reasoning Trace"}
-              </span>
-              <span className="text-[11px] font-mono-tech opacity-75">
-                ({reasoning?.length ?? 0} chars)
-              </span>
-            </div>
-            {isOpen ? (
-              <ChevronDown className="w-3.5 h-3.5" />
-            ) : (
-              <ChevronRight className="w-3.5 h-3.5" />
-            )}
+            <ChevronRight className={`size-3.5 transition-transform ${isOpen ? "rotate-90" : ""}`} />
+            <span className={thinking ? "animate-pulse" : ""}>{thinking ? "Thinking" : "Thoughts"}</span>
           </button>
-
           {isOpen && (
-            <div
-              className="px-3.5 py-2.5 border-t text-xs font-mono-tech whitespace-pre-wrap leading-relaxed text-[var(--color-muted-foreground)] max-h-72 overflow-y-auto"
-              style={{ borderColor: "var(--color-border)" }}
-            >
+            <div className="selectable mt-1.5 max-h-72 overflow-y-auto whitespace-pre-wrap border-l-2 border-line-strong pl-3.5 text-[13px] text-dim">
               {reasoning}
             </div>
           )}
         </div>
       )}
 
-      <div className="markdown-body prose-sm max-w-none break-words [&_p]:my-2 [&_p:first-child]:mt-0 [&_p:last-child]:mb-0 [&_ul]:list-disc [&_ul]:pl-5 [&_ul]:my-2 [&_ol]:list-decimal [&_ol]:pl-5 [&_ol]:my-2 [&_blockquote]:border-l-2 [&_blockquote]:border-emerald-500/60 [&_blockquote]:pl-3 [&_blockquote]:text-[var(--color-muted-foreground)] [&_table]:w-full [&_table]:border-collapse [&_table]:my-3 [&_th]:border [&_th]:border-[var(--color-border)] [&_th]:px-2.5 [&_th]:py-1.5 [&_th]:text-left [&_th]:bg-[var(--color-muted)] [&_td]:border [&_td]:border-[var(--color-border)] [&_td]:px-2.5 [&_td]:py-1.5 [&_a]:text-emerald-400 [&_a]:underline">
+      <div className="markdown-body [&_h1]:text-xl [&_h2]:text-lg [&_h3]:text-base [&_h1]:font-semibold [&_h2]:font-semibold [&_h3]:font-semibold [&_h1]:mt-5 [&_h2]:mt-5 [&_h3]:mt-4 [&_h1]:mb-2 [&_h2]:mb-2 [&_h3]:mb-1 max-w-none break-words [&_p]:my-2 [&_p:first-child]:mt-0 [&_p:last-child]:mb-0 [&_ul]:list-disc [&_ul]:pl-5 [&_ul]:my-2 [&_ol]:list-decimal [&_ol]:pl-5 [&_ol]:my-2 [&_blockquote]:border-l-2 [&_blockquote]:border-line-strong [&_blockquote]:pl-3 [&_blockquote]:text-dim [&_table]:w-full [&_table]:border-collapse [&_table]:my-3 [&_th]:border [&_th]:border-line [&_th]:px-2.5 [&_th]:py-1.5 [&_th]:text-left [&_th]:bg-card [&_td]:border [&_td]:border-line [&_td]:px-2.5 [&_td]:py-1.5 [&_a]:text-link [&_a]:underline">
         <ReactMarkdown
           remarkPlugins={[remarkGfm, remarkMath]}
           rehypePlugins={[rehypeKatex, rehypeHighlight]}
           components={{
+            // A link must not replace the app itself.
+            a({ href, children }) {
+              return (
+                <a
+                  href={href}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    if (href && /^https?:/.test(href)) void openExternal(href);
+                  }}
+                >
+                  {children}
+                </a>
+              );
+            },
+            // Remote images would tell their server what was generated here.
+            img({ alt, src }) {
+              return <span className="text-dim">[image: {alt || String(src ?? "")}]</span>;
+            },
             pre({ children }) {
               return <>{children}</>;
             },
