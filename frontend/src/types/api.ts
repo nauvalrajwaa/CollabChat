@@ -1,0 +1,415 @@
+export type HealthLevel = "ok" | "warn" | "error";
+export type GpuTier = "CPU" | "T4" | "L4" | "G4" | "A100" | "H100";
+export type EngineType = "llama.cpp" | "vllm";
+export type StorageMode = "stage_nvme" | "direct_drive";
+export type VramFitLevel = "full_gpu" | "tight_fit" | "partial_offload" | "too_large";
+
+export interface HealthResponse {
+  status: "ok";
+  version: string;
+  backend_port: number;
+  openai_server_running: boolean;
+  openai_server_port: number;
+  colab_cli_version: string | null;
+}
+
+export interface TokenLifecycleInfo {
+  layer: string;
+  token_type: string;
+  lifetime: string;
+  auto_refresh: boolean;
+  notes: string;
+  remediation: string;
+}
+
+export interface PermissionCheckItem {
+  id: string;
+  label: string;
+  status: HealthLevel;
+  summary: string;
+  detail: string;
+  action_label: string | null;
+  action_id: string | null;
+  metadata: Record<string, unknown>;
+}
+
+export interface AuthVerificationReport {
+  overall_status: "ready" | "attention" | "action_required";
+  checked_at: string;
+  email: string | null;
+  auth_provider: string;
+  colab_cli: PermissionCheckItem;
+  oauth2: PermissionCheckItem;
+  ssh_key: PermissionCheckItem;
+  compute_units: PermissionCheckItem;
+  drive_access: PermissionCheckItem;
+  expiration_matrix: TokenLifecycleInfo[];
+}
+
+export interface OAuthStartResponse {
+  flow_id: string;
+  auth_url: string;
+  redirect_uri: string;
+  scopes: string[];
+}
+
+export interface SshKeyGenerateResponse {
+  ok: boolean;
+  pubkey_path: string;
+  key_type: string;
+  message: string;
+}
+
+export interface GpuSpec {
+  id: GpuTier;
+  name: string;
+  vram_gb: number;
+  system_ram_gb: number;
+  high_mem_ram_gb: number | null;
+  est_cu_per_hour: number;
+  est_cu_range: string;
+  supports_high_mem: boolean;
+  recommended_params: string;
+  supported_engines: EngineType[];
+  best_for: string;
+}
+
+export interface UsageInfo {
+  balance: number;
+  rate_hourly: number;
+  active_assignments: number;
+  estimated_hours_by_gpu: Record<string, number>;
+  fetched_at: string;
+  error: string | null;
+}
+
+export interface ColabSessionInfo {
+  name: string;
+  endpoint: string;
+  accelerator: string;
+  variant: string;
+  machine_shape: string;
+  status: string;
+  drive_mounted: boolean;
+  drive_mount_path: string;
+  is_orphan: boolean;
+  token_expires_at: string | null;
+}
+
+export interface SessionsListResponse {
+  sessions: ColabSessionInfo[];
+  active_session_name: string | null;
+  drive_mounted: boolean;
+  drive_mount_path: string;
+}
+
+export interface DriveConsentPrompt {
+  request_id: string;
+  session_name: string;
+  consent_url: string;
+  expected_email: string | null;
+  mount_path: string;
+  created_at: string;
+  status: "waiting" | "completing" | "mounted" | "failed" | "cancelled";
+  message: string;
+}
+
+export interface MountDriveResponse {
+  status: "mounted" | "consent_required" | "error";
+  session_name: string;
+  mount_path: string;
+  request_id: string | null;
+  consent_url: string | null;
+  expected_email: string | null;
+  message: string;
+}
+
+export interface EngineStatus {
+  state:
+    | "idle"
+    | "provisioning"
+    | "mounting_drive"
+    | "staging"
+    | "starting"
+    | "running"
+    | "error";
+  engine: EngineType | null;
+  session_name: string | null;
+  gpu: string | null;
+  model_id: string | null;
+  model_name: string | null;
+  model_path: string | null;
+  storage_mode: StorageMode;
+  tunnel_connected: boolean;
+  tunnel_local_port: number;
+  remote_port: number;
+  context_length: number;
+  gpu_layers: number;
+  flash_attention: boolean;
+  kv_cache_quant: string;
+  idle_timeout_min: number;
+  stop_vm_on_idle: boolean;
+  last_activity_at: string | null;
+  started_at: string | null;
+  progress_message: string;
+  error_message: string | null;
+}
+
+export interface LoadModelRequest {
+  session_name?: string | null;
+  gpu: GpuTier;
+  high_mem?: boolean;
+  engine: EngineType;
+  model_source: "drive" | "huggingface";
+  drive_model_id?: string | null;
+  model_path?: string | null;
+  hf_repo_id?: string | null;
+  hf_filename?: string | null;
+  mmproj_path?: string | null;
+  storage_mode: StorageMode;
+  context_length: number;
+  gpu_layers: number;
+  flash_attention: boolean;
+  kv_cache_quant: string;
+  gpu_memory_utilization?: number;
+  max_model_len?: number;
+  quantization?: string | null;
+  extra_args?: string[];
+  auto_create_session?: boolean;
+  auto_mount_drive?: boolean;
+}
+
+export interface GpuTelemetry {
+  available: boolean;
+  session_name: string | null;
+  gpu_name: string;
+  vram_used_mb: number;
+  vram_total_mb: number;
+  gpu_util_pct: number;
+  temp_c: number;
+  power_w: number;
+  power_limit_w: number;
+  ram_used_gb: number;
+  ram_total_gb: number;
+  disk_free_gb: number;
+  drive_free_gb: number | null;
+  sampled_at: string;
+}
+
+export interface EngineLogEntry {
+  timestamp: string;
+  level: "info" | "warn" | "error" | "debug";
+  source: string;
+  message: string;
+}
+
+export interface VramFitAssessment {
+  gpu: GpuTier;
+  vram_gb: number;
+  estimated_vram_gb: number;
+  fit: VramFitLevel;
+  label: string;
+  est_tok_per_sec: string;
+}
+
+export interface HubFileOption {
+  filename: string;
+  quantization: string;
+  size_bytes: number;
+  is_mmproj: boolean;
+  is_split: boolean;
+  recommended_engine: EngineType;
+  fit_by_gpu: Record<string, VramFitAssessment>;
+}
+
+export interface HubModelSummary {
+  repo_id: string;
+  name: string;
+  author: string;
+  description: string;
+  tags: string[];
+  categories: string[];
+  downloads: number;
+  likes: number;
+  params_b: number | null;
+  is_unsloth: boolean;
+  is_gguf: boolean;
+  supports_reasoning: boolean;
+  supports_vision: boolean;
+  recommended_engine: EngineType;
+  default_quant: string | null;
+  default_filename: string | null;
+  est_size_gb: number | null;
+  fit_by_gpu: Record<string, VramFitAssessment>;
+}
+
+export interface HubRepoDetail {
+  summary: HubModelSummary;
+  files: HubFileOption[];
+  mmproj_files: HubFileOption[];
+  safetensors_total_bytes: number;
+  vllm_fit_by_gpu: Record<string, VramFitAssessment>;
+}
+
+export interface DriveModelRecord {
+  id: string;
+  name: string;
+  repo_id: string | null;
+  filename: string;
+  drive_path: string;
+  format: "gguf" | "safetensors" | "other";
+  quantization: string;
+  size_bytes: number;
+  engine_hint: EngineType;
+  mmproj_path: string | null;
+  synced_at: string;
+  is_staged_nvme: boolean;
+  fit_by_gpu: Record<string, VramFitAssessment>;
+}
+
+export interface DriveModelsResponse {
+  models: DriveModelRecord[];
+  drive_root: string;
+  drive_mounted: boolean;
+  last_synced_at: string | null;
+  total_size_bytes: number;
+}
+
+export interface DriveDownloadRequest {
+  repo_id: string;
+  filename?: string | null;
+  quantization?: string | null;
+  mmproj_filename?: string | null;
+  engine_hint: EngineType;
+  use_cheap_cpu_vm: boolean;
+  auto_stop_cpu_vm: boolean;
+  session_name?: string | null;
+  hf_token?: string | null;
+}
+
+export interface DownloadJob {
+  id: string;
+  repo_id: string;
+  filename: string;
+  target_drive_path: string;
+  engine_hint: EngineType;
+  session_name: string;
+  used_cpu_vm: boolean;
+  status:
+    | "queued"
+    | "provisioning"
+    | "mounting_drive"
+    | "downloading"
+    | "completed"
+    | "failed"
+    | "cancelled";
+  progress_pct: number;
+  downloaded_bytes: number;
+  total_bytes: number;
+  speed_mbps: number;
+  message: string;
+  error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface InferenceParams {
+  temperature: number;
+  top_p: number;
+  top_k: number;
+  max_tokens: number;
+  repeat_penalty: number;
+  seed: number | null;
+  stop: string[];
+  enable_thinking: boolean;
+}
+
+export interface MessageMetrics {
+  tok_per_sec: number | null;
+  ttft_ms: number | null;
+  prompt_tokens: number | null;
+  completion_tokens: number | null;
+  total_ms: number | null;
+  model_id: string | null;
+  gpu: string | null;
+}
+
+export interface ChatMessage {
+  id: string;
+  conversation_id: string;
+  role: "system" | "user" | "assistant";
+  content: string;
+  reasoning: string | null;
+  metrics: MessageMetrics | null;
+  created_at: string;
+}
+
+export interface ConversationSummary {
+  id: string;
+  title: string;
+  model_id: string | null;
+  system_prompt: string;
+  params: InferenceParams;
+  message_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ConversationDetail extends ConversationSummary {
+  messages: ChatMessage[];
+}
+
+export interface OpenAIServerStatus {
+  running: boolean;
+  host: string;
+  port: number;
+  base_url: string;
+  cors_enabled: boolean;
+  active_model: string | null;
+  tunnel_ready: boolean;
+  request_count: number;
+}
+
+export interface ApiRequestLog {
+  id: string;
+  timestamp: string;
+  method: string;
+  path: string;
+  model: string | null;
+  status_code: number;
+  duration_ms: number;
+  prompt_tokens: number | null;
+  completion_tokens: number | null;
+  tok_per_sec: number | null;
+  stream: boolean;
+  client_ip: string;
+  error: string | null;
+}
+
+export interface AppSettingsModel {
+  drive_mount_path: string;
+  drive_models_subpath: string;
+  default_gpu: GpuTier;
+  default_engine: EngineType;
+  default_storage_mode: StorageMode;
+  idle_timeout_min: number;
+  stop_vm_on_idle: boolean;
+  openai_port: number;
+  openai_auto_start: boolean;
+  hf_token_set: boolean;
+  theme: "dark" | "light";
+}
+
+export interface CollabChatDesktopBridge {
+  backendUrl: string;
+  platform: string;
+  appVersion: string;
+  isElectron: boolean;
+  openExternal: (url: string) => Promise<void>;
+}
+
+declare global {
+  interface Window {
+    collabChatDesktop?: CollabChatDesktopBridge;
+  }
+}

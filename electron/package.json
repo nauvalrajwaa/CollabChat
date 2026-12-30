@@ -1,0 +1,49 @@
+{
+  "name": "collabchat-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "CollabChat Electron Desktop Shell for macOS",
+  "main": "main.cjs",
+  "scripts": {
+    "dev": "COLLABCHAT_DEV=1 electron .",
+    "start": "electron .",
+    "build:mac": "electron-builder --mac"
+  },
+  "devDependencies": {
+    "electron": "^34.2.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "com.nauvalrajwaa.collabchat",
+    "productName": "CollabChat",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "main.cjs",
+      "preload.cjs",
+      "assets/**/*",
+      {
+        "from": "../frontend/dist",
+        "to": "renderer",
+        "filter": ["**/*"]
+      }
+    ],
+    "extraResources": [
+      {
+        "from": "../backend",
+        "to": "backend",
+        "filter": [
+          "pyproject.toml",
+          "uv.lock",
+          "collabchat_backend/**/*"
+        ]
+      }
+    ],
+    "mac": {
+      "category": "public.app-category.developer-tools",
+      "target": ["dir", "dmg"],
+      "darkModeSupport": true
+    }
+  }
+}

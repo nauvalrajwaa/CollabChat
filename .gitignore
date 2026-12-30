@@ -1,0 +1,33 @@
+# Dependencies
+node_modules/
+.venv/
+backend/.venv/
+**/__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Builds & packaged apps
+frontend/dist/
+electron/dist/
+electron/release/
+*.dmg
+*.zip
+
+# Local runtime state & databases
+*.db
+*.sqlite
+*.sqlite3
+.env
+.env.local
+backend/data/
+.DS_Store
+*.log
+
+# Secrets / credentials (never commit)
+*oauth*.json
+*token*.json
+*credentials*.json
+id_ed25519*
+id_ecdsa*

@@ -1,0 +1,42 @@
+# CollabChat Architecture & Token Lifecycle Reference
+
+## 1. System Overview
+
+CollabChat is a native macOS Desktop Application (**Electron** + **React/TypeScript/Tailwind**) backed by a local Python **FastAPI** sidecar (`127.0.0.1:8765`) that orchestrates remote **Google Colab** GPU/CPU runtimes via **`google-colab-cli` (`v0.8.1+`)**.
+
+```mermaid
+flowchart LR
+    UI["Electron + React UI\n(LM Studio / Unsloth Style)"] <--> API["Local FastAPI Sidecar\n127.0.0.1:8765 + SQLite"]
+    Ext["External Clients\n(Cursor, Cline, Python SDK)"] <--> OAI["OpenAI Proxy Server\n127.0.0.1:1234/v1"]
+    OAI <--> API
+    API <--> CLI["colab_cli v0.8.1\n(Auth, CCU, Sessions, DriveFS Hook)"]
+    API <--> SSH["OpenSSH -L 18080:127.0.0.1:8080\n(ProxyCommand: colab ssh --proxy-mode)"]
+    SSH <--> ENG["Colab GPU VM (T4/L4/A100/H100)\nllama-server OR vLLM :8080"]
+    ENG <--> NVME["VM NVMe Staging\n/content/models"]
+    NVME <--> DRV["Google Drive FUSE\n/content/drive/MyDrive/CollabChat/models"]
+```
+
+## 2. Verified `google-colab-cli` v0.8.1 Token & Access Lifecycle
+
+Audited directly from `colab_cli/auth.py`, `colab_cli/common.py`, `colab_cli/commands/automation.py`, and `colab_cli/commands/ssh.py`:
+
+| Layer | Token / Mechanism | Expiration | Auto-Refresh | Practical Impact & Mitigation |
+| :--- | :--- | :--- | :--- | :--- |
+| **CLI OAuth2 Access Token** | Bearer token in OS Keychain (`google-colab-cli/oauth_token`) | **1 hour (3600s)** | **Yes** (`google.oauth2.credentials.Credentials.refresh`) | Transparently refreshed before API calls; verified via `/api/auth/verify` against `oauth2.googleapis.com/tokeninfo`. |
+| **CLI OAuth2 Refresh Token** | Google Cloud SDK production client (`764086051850-...`) | **Long-lived (up to 6 months unused)** | N/A | **Not** subject to the 7-day GCP "Testing" app cap for personal `@gmail.com` accounts. Invalidated only on 6-month inactivity, password reset, manual revocation, 100-token FIFO eviction, or Google Workspace org session policy. |
+| **Runtime Proxy Token** | `runtimeProxyInfo.token` for Jupyter kernel & `/colab/ssh` WS | **1 hour (3600s)** | **Yes** (`TOKEN_REFRESH_MARGIN = 5m`) | `colab_cli` v0.8.1 auto-refreshes via `list_assignments()`. CollabChat adds an **SSH Tunnel Watchdog** that refreshes the proxy token and reconnects `-L` without killing `llama-server`/`vLLM`. |
+| **Google Drive Mount (`dfs_ephemeral`)** | Colab `credentials-propagation` hook for FUSE `/content/drive` | **Per-VM runtime (~12–24h or ~90m idle)** | **Auto-propagated when account consent is active** | If account Drive consent is active, `dryrun=true` returns `success: true` (zero-click mount). If Google requires re-consent, CollabChat intercepts `unauthorized_redirect_uri` and opens the in-app **Drive Consent Modal** (no terminal TTY needed). |
+| **Colab VM Runtime** | Assigned T4 / L4 / G4 / A100 / H100 / CPU VM | **~12h standard / ~24h Pro+ / ~90m idle** | No | Protected by **Auto-Idle Shutdown Watchdog** and **Electron Quit Guard** to prevent Compute Unit leakage. |
+
+## 3. Dual Inference Engine & Hybrid Drive Storage
+
+- **`llama.cpp` (`llama-server`)**:
+  - Default engine for GGUF & **Unsloth Dynamic 2.0 GGUF** models.
+  - Auto-caches CUDA binary bundle in `MyDrive/CollabChat/bin/llama-cpp/` after first setup so subsequent sessions start in seconds.
+  - Supports `--ctx-size`, `--n-gpu-layers`, `--flash-attn`, `--cache-type-k/v`, `--mmproj` vision adapters, `--jinja`, and `--reasoning-format deepseek`.
+- **`vLLM`**:
+  - Optional high-throughput engine for safetensors, FP8, and AWQ models on L4, A100, and H100.
+- **Hybrid Smart Storage**:
+  - **Permanent library**: `MyDrive/CollabChat/models/` on Google Drive + local SQLite metadata cache (`drive_models`) so the model catalog stays browsable even when all Colab VMs are stopped.
+  - **Cheap CPU VM Downloader**: Downloads Hugging Face weights directly into Drive using `HF_HUB_ENABLE_HF_TRANSFER=1` on a low-cost CPU runtime (~0.07–0.26 CU/hr instead of burning A100 CU), with optional automatic VM shutdown on completion.
+  - **Stage-to-NVMe vs Direct-Drive**: Toggle between fast-copying model weights to local VM NVMe (`/content/models`) for optimal load/inference speed or streaming directly from Google Drive FUSE.

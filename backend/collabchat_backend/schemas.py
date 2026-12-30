@@ -1,0 +1,475 @@
+"""Shared Pydantic v2 schemas for CollabChat API (single source of truth)."""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+HealthLevel = Literal["ok", "warn", "error"]
+GpuTier = Literal["CPU", "T4", "L4", "G4", "A100", "H100"]
+EngineType = Literal["llama.cpp", "vllm"]
+StorageMode = Literal["stage_nvme", "direct_drive"]
+VramFitLevel = Literal["full_gpu", "tight_fit", "partial_offload", "too_large"]
+
+
+class HealthResponse(BaseModel):
+    status: Literal["ok"] = "ok"
+    version: str
+    backend_port: int
+    openai_server_running: bool
+    openai_server_port: int
+    colab_cli_version: str | None = None
+
+
+class TokenLifecycleInfo(BaseModel):
+    layer: str
+    token_type: str
+    lifetime: str
+    auto_refresh: bool
+    notes: str
+    remediation: str
+
+
+class PermissionCheckItem(BaseModel):
+    id: str
+    label: str
+    status: HealthLevel
+    summary: str
+    detail: str = ""
+    action_label: str | None = None
+    action_id: str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class AuthVerificationReport(BaseModel):
+    overall_status: Literal["ready", "attention", "action_required"]
+    checked_at: str
+    email: str | None = None
+    auth_provider: str = "oauth2"
+    colab_cli: PermissionCheckItem
+    oauth2: PermissionCheckItem
+    ssh_key: PermissionCheckItem
+    compute_units: PermissionCheckItem
+    drive_access: PermissionCheckItem
+    expiration_matrix: list[TokenLifecycleInfo]
+
+
+class OAuthStartResponse(BaseModel):
+    flow_id: str
+    auth_url: str
+    redirect_uri: str
+    scopes: list[str]
+
+
+class OAuthCompleteRequest(BaseModel):
+    flow_id: str
+    code: str
+
+
+class SshKeyGenerateRequest(BaseModel):
+    key_path: str | None = None
+    force: bool = False
+
+
+class SshKeyGenerateResponse(BaseModel):
+    ok: bool
+    pubkey_path: str
+    key_type: str
+    message: str
+
+
+class GpuSpec(BaseModel):
+    id: GpuTier
+    name: str
+    vram_gb: float
+    system_ram_gb: float
+    high_mem_ram_gb: float | None = None
+    est_cu_per_hour: float
+    est_cu_range: str
+    supports_high_mem: bool
+    recommended_params: str
+    supported_engines: list[EngineType]
+    best_for: str
+
+
+class UsageInfo(BaseModel):
+    balance: float
+    rate_hourly: float
+    active_assignments: int
+    estimated_hours_by_gpu: dict[str, float] = Field(default_factory=dict)
+    fetched_at: str
+    error: str | None = None
+
+
+class ColabSessionInfo(BaseModel):
+    name: str
+    endpoint: str
+    accelerator: str
+    variant: str
+    machine_shape: str
+    status: str = "IDLE"
+    drive_mounted: bool = False
+    drive_mount_path: str = "/content/drive"
+    is_orphan: bool = False
+    token_expires_at: str | None = None
+
+
+class SessionsListResponse(BaseModel):
+    sessions: list[ColabSessionInfo]
+    active_session_name: str | None = None
+    drive_mounted: bool = False
+    drive_mount_path: str = "/content/drive"
+
+
+class CreateSessionRequest(BaseModel):
+    name: str | None = None
+    gpu: GpuTier = "L4"
+    high_mem: bool = False
+    auto_mount_drive: bool = True
+
+
+class MountDriveRequest(BaseModel):
+    path: str = "/content/drive"
+    timeout_sec: int = 300
+
+
+class DriveConsentPrompt(BaseModel):
+    request_id: str
+    session_name: str
+    consent_url: str
+    expected_email: str | None = None
+    mount_path: str
+    created_at: str
+    status: Literal["waiting", "completing", "mounted", "failed", "cancelled"] = "waiting"
+    message: str = ""
+
+
+class MountDriveResponse(BaseModel):
+    status: Literal["mounted", "consent_required", "error"]
+    session_name: str
+    mount_path: str
+    request_id: str | None = None
+    consent_url: str | None = None
+    expected_email: str | None = None
+    message: str
+
+
+class EngineStatus(BaseModel):
+    state: Literal[
+        "idle", "provisioning", "mounting_drive", "staging", "starting", "running", "error"
+    ]
+    engine: EngineType | None = None
+    session_name: str | None = None
+    gpu: str | None = None
+    model_id: str | None = None
+    model_name: str | None = None
+    model_path: str | None = None
+    storage_mode: StorageMode = "stage_nvme"
+    tunnel_connected: bool = False
+    tunnel_local_port: int = 18080
+    remote_port: int = 8080
+    context_length: int = 8192
+    gpu_layers: int = -1
+    flash_attention: bool = True
+    kv_cache_quant: str = "q8_0"
+    idle_timeout_min: int = 45
+    stop_vm_on_idle: bool = True
+    last_activity_at: str | None = None
+    started_at: str | None = None
+    progress_message: str = ""
+    error_message: str | None = None
+
+
+class LoadModelRequest(BaseModel):
+    session_name: str | None = None
+    gpu: GpuTier = "L4"
+    high_mem: bool = False
+    engine: EngineType = "llama.cpp"
+    model_source: Literal["drive", "huggingface"] = "drive"
+    drive_model_id: str | None = None
+    model_path: str | None = None
+    hf_repo_id: str | None = None
+    hf_filename: str | None = None
+    mmproj_path: str | None = None
+    storage_mode: StorageMode = "stage_nvme"
+    context_length: int = 8192
+    gpu_layers: int = -1
+    flash_attention: bool = True
+    kv_cache_quant: str = "q8_0"
+    gpu_memory_utilization: float = 0.90
+    max_model_len: int = 8192
+    quantization: str | None = None
+    extra_args: list[str] = Field(default_factory=list)
+    auto_create_session: bool = True
+    auto_mount_drive: bool = True
+
+
+class UnloadModelRequest(BaseModel):
+    stop_vm: bool = False
+
+
+class IdlePolicyRequest(BaseModel):
+    idle_timeout_min: int = Field(ge=0, le=720)
+    stop_vm_on_idle: bool = True
+
+
+class GpuTelemetry(BaseModel):
+    available: bool = False
+    session_name: str | None = None
+    gpu_name: str = "No GPU attached"
+    vram_used_mb: float = 0.0
+    vram_total_mb: float = 0.0
+    gpu_util_pct: float = 0.0
+    temp_c: float = 0.0
+    power_w: float = 0.0
+    power_limit_w: float = 0.0
+    ram_used_gb: float = 0.0
+    ram_total_gb: float = 0.0
+    disk_free_gb: float = 0.0
+    drive_free_gb: float | None = None
+    sampled_at: str
+
+
+class EngineLogEntry(BaseModel):
+    timestamp: str
+    level: Literal["info", "warn", "error", "debug"] = "info"
+    source: str = "system"
+    message: str
+
+
+class VramFitAssessment(BaseModel):
+    gpu: GpuTier
+    vram_gb: float
+    estimated_vram_gb: float
+    fit: VramFitLevel
+    label: str
+    est_tok_per_sec: str
+
+
+class HubFileOption(BaseModel):
+    filename: str
+    quantization: str
+    size_bytes: int
+    is_mmproj: bool = False
+    is_split: bool = False
+    recommended_engine: EngineType = "llama.cpp"
+    fit_by_gpu: dict[str, VramFitAssessment] = Field(default_factory=dict)
+
+
+class HubModelSummary(BaseModel):
+    repo_id: str
+    name: str
+    author: str
+    description: str = ""
+    tags: list[str] = Field(default_factory=list)
+    categories: list[str] = Field(default_factory=list)
+    downloads: int = 0
+    likes: int = 0
+    params_b: float | None = None
+    is_unsloth: bool = False
+    is_gguf: bool = True
+    supports_reasoning: bool = False
+    supports_vision: bool = False
+    recommended_engine: EngineType = "llama.cpp"
+    default_quant: str | None = None
+    default_filename: str | None = None
+    est_size_gb: float | None = None
+    fit_by_gpu: dict[str, VramFitAssessment] = Field(default_factory=dict)
+
+
+class HubRepoDetail(BaseModel):
+    summary: HubModelSummary
+    files: list[HubFileOption]
+    mmproj_files: list[HubFileOption] = Field(default_factory=list)
+    safetensors_total_bytes: int = 0
+    vllm_fit_by_gpu: dict[str, VramFitAssessment] = Field(default_factory=dict)
+
+
+class DriveModelRecord(BaseModel):
+    id: str
+    name: str
+    repo_id: str | None = None
+    filename: str
+    drive_path: str
+    format: Literal["gguf", "safetensors", "other"] = "gguf"
+    quantization: str = "unknown"
+    size_bytes: int = 0
+    engine_hint: EngineType = "llama.cpp"
+    mmproj_path: str | None = None
+    synced_at: str
+    is_staged_nvme: bool = False
+    fit_by_gpu: dict[str, VramFitAssessment] = Field(default_factory=dict)
+
+
+class DriveModelsResponse(BaseModel):
+    models: list[DriveModelRecord]
+    drive_root: str
+    drive_mounted: bool
+    last_synced_at: str | None = None
+    total_size_bytes: int = 0
+
+
+class DriveDownloadRequest(BaseModel):
+    repo_id: str
+    filename: str | None = None
+    quantization: str | None = None
+    mmproj_filename: str | None = None
+    engine_hint: EngineType = "llama.cpp"
+    use_cheap_cpu_vm: bool = True
+    auto_stop_cpu_vm: bool = True
+    session_name: str | None = None
+    hf_token: str | None = None
+
+
+class DownloadJob(BaseModel):
+    id: str
+    repo_id: str
+    filename: str
+    target_drive_path: str
+    engine_hint: EngineType = "llama.cpp"
+    session_name: str
+    used_cpu_vm: bool = True
+    status: Literal[
+        "queued",
+        "provisioning",
+        "mounting_drive",
+        "downloading",
+        "completed",
+        "failed",
+        "cancelled",
+    ]
+    progress_pct: float = 0.0
+    downloaded_bytes: int = 0
+    total_bytes: int = 0
+    speed_mbps: float = 0.0
+    message: str = ""
+    error: str | None = None
+    created_at: str
+    updated_at: str
+
+
+class InferenceParams(BaseModel):
+    temperature: float = 0.7
+    top_p: float = 0.9
+    top_k: int = 40
+    max_tokens: int = 2048
+    repeat_penalty: float = 1.05
+    seed: int | None = None
+    stop: list[str] = Field(default_factory=list)
+    enable_thinking: bool = True
+
+
+class MessageMetrics(BaseModel):
+    tok_per_sec: float | None = None
+    ttft_ms: float | None = None
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    total_ms: float | None = None
+    model_id: str | None = None
+    gpu: str | None = None
+
+
+class ChatMessage(BaseModel):
+    id: str
+    conversation_id: str
+    role: Literal["system", "user", "assistant"]
+    content: str
+    reasoning: str | None = None
+    metrics: MessageMetrics | None = None
+    created_at: str
+
+
+class ConversationSummary(BaseModel):
+    id: str
+    title: str
+    model_id: str | None = None
+    system_prompt: str = "You are a helpful, accurate AI assistant."
+    params: InferenceParams = Field(default_factory=InferenceParams)
+    message_count: int = 0
+    created_at: str
+    updated_at: str
+
+
+class ConversationDetail(ConversationSummary):
+    messages: list[ChatMessage] = Field(default_factory=list)
+
+
+class CreateConversationRequest(BaseModel):
+    title: str = "New Chat"
+    system_prompt: str = "You are a helpful, accurate AI assistant."
+    params: InferenceParams | None = None
+
+
+class UpdateConversationRequest(BaseModel):
+    title: str | None = None
+    system_prompt: str | None = None
+    params: InferenceParams | None = None
+
+
+class StreamMessageRequest(BaseModel):
+    content: str
+    params: InferenceParams | None = None
+    system_prompt: str | None = None
+    regenerate_from_message_id: str | None = None
+
+
+class OpenAIServerStatus(BaseModel):
+    running: bool
+    host: str = "127.0.0.1"
+    port: int = 1234
+    base_url: str = "http://127.0.0.1:1234/v1"
+    cors_enabled: bool = True
+    active_model: str | None = None
+    tunnel_ready: bool = False
+    request_count: int = 0
+
+
+class StartOpenAIServerRequest(BaseModel):
+    host: str = "127.0.0.1"
+    port: int = Field(default=1234, ge=1024, le=65535)
+    cors_enabled: bool = True
+
+
+class ApiRequestLog(BaseModel):
+    id: str
+    timestamp: str
+    method: str
+    path: str
+    model: str | None = None
+    status_code: int
+    duration_ms: float
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    tok_per_sec: float | None = None
+    stream: bool = False
+    client_ip: str = "127.0.0.1"
+    error: str | None = None
+
+
+class AppSettingsModel(BaseModel):
+    drive_mount_path: str = "/content/drive"
+    drive_models_subpath: str = "MyDrive/CollabChat/models"
+    default_gpu: GpuTier = "L4"
+    default_engine: EngineType = "llama.cpp"
+    default_storage_mode: StorageMode = "stage_nvme"
+    idle_timeout_min: int = 45
+    stop_vm_on_idle: bool = True
+    openai_port: int = 1234
+    openai_auto_start: bool = True
+    hf_token_set: bool = False
+    theme: Literal["dark", "light"] = "dark"
+
+
+class UpdateAppSettingsRequest(BaseModel):
+    drive_mount_path: str | None = None
+    drive_models_subpath: str | None = None
+    default_gpu: GpuTier | None = None
+    default_engine: EngineType | None = None
+    default_storage_mode: StorageMode | None = None
+    idle_timeout_min: int | None = None
+    stop_vm_on_idle: bool | None = None
+    openai_port: int | None = None
+    openai_auto_start: bool | None = None
+    hf_token: str | None = None
+    theme: Literal["dark", "light"] | None = None
