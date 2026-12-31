@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import aiosqlite
+from pydantic import TypeAdapter
 
 from collabchat_backend.config import settings
 from collabchat_backend.gpu_catalog import build_fit_matrix
@@ -27,12 +28,16 @@ from collabchat_backend.schemas import (
     InferenceParams,
     MessageMetrics,
     Provider,
+    ToolStep,
     UpdateAppSettingsRequest,
     UpdateConversationRequest,
 )
 
 _SETTINGS_KEY = "app_settings_json"
 _HF_TOKEN_KEY = "hf_token_secret"
+# Counts changes to stored values that must be made only once.
+_DATA_VERSION = 1
+_TOOL_STEPS = TypeAdapter(list[ToolStep])
 
 
 def _utc_now_iso() -> str:
@@ -79,6 +84,7 @@ class Database:
                     content TEXT NOT NULL,
                     reasoning TEXT,
                     metrics_json TEXT,
+                    steps_json TEXT,
                     created_at TEXT NOT NULL
                 );
 
@@ -167,10 +173,15 @@ class Database:
                 );
                 """
             )
-            # Databases from before this column existed.
-            columns = await conn.execute_fetchall("PRAGMA table_info(download_jobs)")
-            if "mmproj_filename" not in {row[1] for row in columns}:
-                await conn.execute("ALTER TABLE download_jobs ADD COLUMN mmproj_filename TEXT")
+            # Databases from before these columns existed.
+            for table, column in (
+                ("download_jobs", "mmproj_filename"),
+                ("messages", "steps_json"),
+            ):
+                columns = await conn.execute_fetchall(f"PRAGMA table_info({table})")
+                if column not in {row[1] for row in columns}:
+                    await conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
+            await self._update_old_values(conn)
             # Nothing is downloading at startup, so such rows are left over from an earlier run.
             await conn.execute(
                 """
@@ -184,6 +195,19 @@ class Database:
         # Holds chats and, if set, the Hugging Face token.
         self.db_path.parent.chmod(0o700)
         self.db_path.chmod(0o600)
+
+    @staticmethod
+    async def _update_old_values(conn: aiosqlite.Connection) -> None:
+        (version,) = next(iter(await conn.execute_fetchall("PRAGMA user_version")))
+        if version < 1:
+            # Every chat had this limit, which cut long replies off. Now there is none by default.
+            await conn.execute(
+                """
+                UPDATE conversations SET params_json = json_set(params_json, '$.max_tokens', NULL)
+                WHERE json_extract(params_json, '$.max_tokens') = 2048
+                """
+            )
+        await conn.execute(f"PRAGMA user_version = {_DATA_VERSION}")
 
     # ------------------------------------------------------------------
     # Conversations & Messages
@@ -225,6 +249,7 @@ class Database:
             reasoning=row["reasoning"],
             metrics=metrics,
             attachments=attachments or [],
+            steps=_TOOL_STEPS.validate_json(row["steps_json"]) if row["steps_json"] else [],
             created_at=row["created_at"],
         )
 
@@ -353,17 +378,20 @@ class Database:
         reasoning: str | None = None,
         metrics: MessageMetrics | None = None,
         attachments: list[Attachment] | None = None,
+        steps: list[ToolStep] | None = None,
     ) -> ChatMessage:
         msg_id = uuid.uuid4().hex[:16]
         now = _utc_now_iso()
         metrics_json = metrics.model_dump_json() if metrics is not None else None
+        steps_json = _TOOL_STEPS.dump_json(steps).decode() if steps else None
         async with self._connect() as conn:
             await conn.execute(
                 """
-                INSERT INTO messages (id, conversation_id, role, content, reasoning, metrics_json, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO messages (id, conversation_id, role, content, reasoning, metrics_json,
+                                      steps_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (msg_id, conversation_id, role, content, reasoning, metrics_json, now),
+                (msg_id, conversation_id, role, content, reasoning, metrics_json, steps_json, now),
             )
             await conn.executemany(
                 "UPDATE attachments SET message_id = ?, sent = 1 WHERE id = ?",
@@ -382,6 +410,7 @@ class Database:
             reasoning=reasoning,
             metrics=metrics,
             attachments=attachments or [],
+            steps=steps or [],
             created_at=now,
         )
 

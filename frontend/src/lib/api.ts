@@ -38,6 +38,7 @@ import type {
   SessionsListResponse,
   SshKeyGenerateResponse,
   UsageInfo,
+  ToolStep,
 } from "../types/api";
 
 export const API_BASE =
@@ -543,6 +544,8 @@ export interface ChatStreamHandlers {
   onStatus: (message: string) => void;
   onDeltaContent: (delta: string) => void;
   onDeltaReasoning: (delta: string) => void;
+  /** The model began or finished a search or page. */
+  onStep: (index: number, step: ToolStep) => void;
   onMetrics: (metrics: MessageMetrics) => void;
   onDone: (payload?: { message_id?: string; metrics?: MessageMetrics }) => void;
   onError: (errMsg: string) => void;
@@ -653,6 +656,12 @@ export async function streamChatMessage(
         (parsed.reasoning as string | undefined) ??
         "";
       if (delta) handlers.onDeltaReasoning(delta);
+      return;
+    }
+
+    if (type === "step") {
+      const { index, ...step } = parsed as unknown as ToolStep & { index: number };
+      handlers.onStep(index, step);
       return;
     }
 

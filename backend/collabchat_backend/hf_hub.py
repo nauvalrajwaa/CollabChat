@@ -15,6 +15,7 @@ from collabchat_backend.gpu_catalog import (
     extract_quantization,
     get_curated_models,
 )
+from collabchat_backend.image_models import image_note
 from collabchat_backend.schemas import (
     EngineType,
     GpuTier,
@@ -266,6 +267,7 @@ def _summary_from_listing(item: dict[str, Any]) -> HubModelSummary:
         supports_reasoning=supports_reasoning,
         supports_vision=supports_vision or item.get("pipeline_tag") == "image-text-to-text",
         supports_tools=template_supports_tools(gguf.get("chat_template")),
+        image_note=image_note(repo_id, tags),
         recommended_engine="llama.cpp" if gguf else "vllm",
         default_quant="Q4_K_M" if gguf else extract_quantization(repo_id),
         est_size_gb=est_gb,
@@ -411,6 +413,7 @@ class HfHubClient:
             supports_reasoning=supports_reasoning,
             supports_vision=supports_vision,
             supports_tools=template_supports_tools(gguf_meta.get("chat_template")),
+            image_note=image_note(repo_id, tags),
             recommended_engine=rec_engine,
             default_quant=default_opt.quantization if default_opt else None,
             default_filename=default_opt.filename if default_opt else None,

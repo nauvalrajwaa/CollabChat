@@ -155,7 +155,13 @@ export const ModelsView: React.FC<{
                     <tr key={m.id} className="h-11">
                       <td className="truncate px-4" title={m.drive_path}>
                         <span className="font-medium">{m.name}</span>
-                        {m.mmproj_path && <span className="ml-2 text-xs text-dim">reads images</span>}
+                        {m.image_note ? (
+                          <span className="ml-2 text-xs text-warn" title={m.image_note}>
+                            does not create images
+                          </span>
+                        ) : (
+                          m.mmproj_path && <span className="ml-2 text-xs text-dim">reads images</span>
+                        )}
                       </td>
                       <td className="truncate text-dim">
                         {m.engine_hint === "sd.cpp" ? "Creates images" : m.quantization}

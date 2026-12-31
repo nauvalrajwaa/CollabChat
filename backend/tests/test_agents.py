@@ -263,6 +263,15 @@ async def test_agent_waits_for_approval_and_then_gets_the_output(
         assert refused.is_error and "did not allow" in refused.content[0].text
 
 
+async def test_agent_gets_an_answer_that_stayed_in_the_thinking() -> None:
+    class Engine(LocalApp):
+        async def request(self, *_: Any, **__: Any) -> Any:
+            message = {"content": "", "reasoning_content": "A tiger."}
+            return {"choices": [{"message": message, "finish_reason": "stop"}]}
+
+    assert await Engine("Claude Desktop").ask({"messages": []}) == "A tiger."
+
+
 def test_long_output_keeps_its_end() -> None:
     text = mcp_server.shorten("start" + "x" * 50_000 + "the error")
     assert text.startswith("start") and text.endswith("the error") and len(text) < 21_000

@@ -184,6 +184,8 @@ class EngineStatus(BaseModel):
     # Media the running model accepts, and whether it answers with images instead of text.
     inputs: list[MediaKind] = Field(default_factory=list)
     creates_images: bool = False
+    # Set for models that belong to an image model but do not create images.
+    image_note: str | None = None
     idle_timeout_min: int = 45
     stop_vm_on_idle: bool = True
     last_activity_at: str | None = None
@@ -289,6 +291,8 @@ class HubModelSummary(BaseModel):
     supports_vision: bool = False
     # Whether the chat template says how to call tools. None when there is no template to read.
     supports_tools: bool | None = None
+    # Set for models that belong to an image model but do not create images.
+    image_note: str | None = None
     recommended_engine: EngineType = "llama.cpp"
     default_quant: str | None = None
     default_filename: str | None = None
@@ -363,6 +367,7 @@ class DriveModelRecord(BaseModel):
     mmproj_path: str | None = None
     synced_at: str
     is_staged_nvme: bool = False
+    image_note: str | None = None
     fit_by_gpu: dict[str, VramFitAssessment] = Field(default_factory=dict)
 
 
@@ -487,11 +492,30 @@ class InferenceParams(BaseModel):
     temperature: float = 0.7
     top_p: float = 0.9
     top_k: int = 40
-    max_tokens: int = 2048
+    # None lets the model write until it is done or its context is full.
+    max_tokens: int | None = Field(default=None, ge=1)
     repeat_penalty: float = 1.05
     seed: int | None = None
     stop: list[str] = Field(default_factory=list)
     enable_thinking: bool = True
+    # Lets the model search the web and open pages.
+    web_access: bool = True
+
+
+class WebSource(BaseModel):
+    title: str
+    url: str
+    excerpt: str = ""
+
+
+class ToolStep(BaseModel):
+    """One thing the model did on the web before it answered."""
+
+    tool: str
+    # The search words or the address.
+    input: str = ""
+    sources: list[WebSource] = Field(default_factory=list)
+    error: str | None = None
 
 
 class MessageMetrics(BaseModel):
@@ -502,6 +526,8 @@ class MessageMetrics(BaseModel):
     total_ms: float | None = None
     model_id: str | None = None
     gpu: str | None = None
+    # Why the reply ends too early: the set length, or no context left.
+    cut_off: Literal["limit", "context"] | None = None
 
 
 class ChatMessage(BaseModel):
@@ -512,6 +538,7 @@ class ChatMessage(BaseModel):
     reasoning: str | None = None
     metrics: MessageMetrics | None = None
     attachments: list[Attachment] = Field(default_factory=list)
+    steps: list[ToolStep] = Field(default_factory=list)
     created_at: str
 
 

@@ -156,6 +156,8 @@ export interface EngineStatus {
   kv_cache_quant: string;
   inputs: MediaKind[];
   creates_images: boolean;
+  /** Set for a model that belongs to an image model but creates no images. */
+  image_note: string | null;
   idle_timeout_min: number;
   stop_vm_on_idle: boolean;
   last_activity_at: string | null;
@@ -252,6 +254,8 @@ export interface HubModelSummary {
   supports_vision: boolean;
   /** Null when the model has no chat template to read. */
   supports_tools: boolean | null;
+  /** Set for a model that belongs to an image model but creates no images. */
+  image_note: string | null;
   recommended_engine: EngineType;
   default_quant: string | null;
   default_filename: string | null;
@@ -355,6 +359,7 @@ export interface DriveModelRecord {
   mmproj_path: string | null;
   synced_at: string;
   is_staged_nvme: boolean;
+  image_note: string | null;
   fit_by_gpu: Record<string, VramFitAssessment>;
 }
 
@@ -451,11 +456,13 @@ export interface InferenceParams {
   temperature: number;
   top_p: number;
   top_k: number;
-  max_tokens: number;
+  /** Null lets the model write until it is done. */
+  max_tokens: number | null;
   repeat_penalty: number;
   seed: number | null;
   stop: string[];
   enable_thinking: boolean;
+  web_access: boolean;
 }
 
 export interface MessageMetrics {
@@ -466,6 +473,23 @@ export interface MessageMetrics {
   total_ms: number | null;
   model_id: string | null;
   gpu: string | null;
+  /** Why the reply ends too early: the set length, or no context left. */
+  cut_off: "limit" | "context" | null;
+}
+
+export interface WebSource {
+  title: string;
+  url: string;
+}
+
+/** One thing the model did on the web before it answered. */
+export interface ToolStep {
+  tool: string;
+  input: string;
+  sources: WebSource[];
+  error: string | null;
+  /** Only while the reply is being written. */
+  running?: boolean;
 }
 
 export interface ChatMessage {
@@ -476,6 +500,7 @@ export interface ChatMessage {
   reasoning: string | null;
   metrics: MessageMetrics | null;
   attachments: Attachment[];
+  steps: ToolStep[];
   created_at: string;
 }
 

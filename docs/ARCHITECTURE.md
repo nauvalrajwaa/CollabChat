@@ -60,6 +60,17 @@ Audited directly from `colab_cli/auth.py`, `colab_cli/common.py`, `colab_cli/com
 - `attachments.py` converts files on arrival with the tools macOS ships: images to PNG or JPEG of at most 2048 px, audio to 16 kHz WAV (MP3 is kept), documents to text. They are stored in `~/.collabchat/attachments` and deleted with their message. They travel inside each request; llama-server keeps them in memory only (checked on a VM: no file contained the image).
 - `providers.py` keeps API keys in the Keychain (service `CollabChat`). They are never in the database or logs, and the UI cannot read them back. A key is only sent over https, except to addresses on the local network.
 - When a provider rejects an optional setting such as `temperature`, the request is repeated without it.
+- Replies have no length limit unless the user sets one; they end when the model is done or its context is full. For llama.cpp, thinking gets at most half of the free room (`thinking_budget_tokens`), so it cannot use up the answer's share. `metrics.cut_off` says why a reply ended early.
+- A model that never closes its thinking has its answer in `reasoning_content`; `chat.py` then shows that as the answer.
+- `image_models.image_note` recognizes models that only help an image model (prompt writers, text encoders) by repository name and tags. Prompt writers get no tools and do not think.
+
+### Web tools (`web_tools.py`)
+
+- With web access on (`params.web_access`, the default), the model gets `web_search` (the `ddgs` library, no API key) and `open_page`. Both run on the Mac. `chat.py` repeats the request with the results, up to 10 rounds and 12 steps. Steps are stored with the message (`steps_json`); page text is not, and is not sent again.
+- Results may fill half of the free context. Long pages come in parts.
+- A web page can contain orders for the model. So `open_page` opens only addresses from the user, a search or an opened page, which keeps a page from sending chat text to an address it makes up. Addresses on this Mac or its network are refused, also after a redirect, and the connection goes to the address that was checked.
+- A server that rejects tools gets the request again without them, and the chat says so.
+- Claude's thinking blocks go back unchanged with the results, as its API requires. Gemini's extra call fields are kept for the same reason.
 
 ## 5. AI Agents
 

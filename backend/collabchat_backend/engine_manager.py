@@ -21,6 +21,7 @@ from collabchat_backend.image_models import (
     FOLDER_PREFIX,
     build_sd_server_command,
     get_image_model,
+    image_note,
 )
 from collabchat_backend.llama_release import get_cuda_builds
 from collabchat_backend.model_plan import vllm_tool_parser
@@ -339,6 +340,7 @@ class EngineManager:
             file_name = posixpath.basename(req.model_path or req.hf_filename or "")
             model_name = re.sub(r"(-\d{5}-of-\d{5})?\.gguf$", "", file_name)
         model_id = req.drive_model_id or req.hf_repo_id or model_name
+        repo_id = req.hf_repo_id
         if image_model := get_image_model(req.hf_repo_id or ""):
             model_name = image_model.name
         if req.drive_model_id:
@@ -346,6 +348,7 @@ class EngineManager:
             if record is not None:
                 model_name = record.name
                 model_id = record.id
+                repo_id = record.repo_id or repo_id
 
         self._previous_session = self.status.session_name
         self.status = EngineStatus(
@@ -360,10 +363,11 @@ class EngineManager:
             tunnel_connected=False,
             tunnel_local_port=settings.tunnel_local_port,
             remote_port=settings.remote_engine_port,
-            context_length=req.context_length,
+            context_length=req.max_model_len if req.engine == "vllm" else req.context_length,
             gpu_layers=req.gpu_layers,
             flash_attention=req.flash_attention,
             kv_cache_quant=req.kv_cache_quant,
+            image_note=image_note(repo_id),
             idle_timeout_min=self.status.idle_timeout_min,
             stop_vm_on_idle=self.status.stop_vm_on_idle,
             progress_message="Looking for a VM",

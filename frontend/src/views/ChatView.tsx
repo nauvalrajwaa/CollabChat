@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowUp,
+  Globe,
   Loader2,
   PanelLeft,
   PanelRight,
@@ -19,6 +20,7 @@ import type {
   EngineStatus,
   InferenceParams,
   MessageMetrics,
+  ToolStep,
 } from "../types/api";
 import {
   createChat,
@@ -37,6 +39,7 @@ import { isLoading, type AppState } from "../lib/useAppState";
 import { ComposerFiles, MessageAttachments, type PendingFile } from "../components/Attachments";
 import { LoadProgress } from "../components/LoadProgress";
 import { MarkdownMessage } from "../components/MarkdownMessage";
+import { WebSteps } from "../components/WebSteps";
 import { Button, CopyButton, IconButton, Input, Row, Select, Toggle, useFeedback } from "../components/ui";
 
 interface ChatViewProps {
@@ -45,6 +48,8 @@ interface ChatViewProps {
   model: ActiveModel;
   onPickModel: (from?: "colab" | "online") => void;
   onBrowse: () => void;
+  /** Shows the models that create images. */
+  onBrowseImages: () => void;
   onCancelLoad: () => void;
   /** Repeats the load that failed for lack of a GPU; null when that is not possible. */
   onRetryLoad: (() => void) | null;
@@ -63,6 +68,7 @@ interface LiveReply {
   content: string;
   reasoning: string;
   status: string;
+  steps: ToolStep[];
 }
 
 /** What to send: a new message, or a new reply to an existing one. */
@@ -79,15 +85,23 @@ const DEFAULT_CONFIG: ChatConfig = {
     temperature: 0.7,
     top_p: 0.9,
     top_k: 40,
-    max_tokens: 2048,
+    max_tokens: null,
     repeat_penalty: 1.05,
     seed: null,
     stop: [],
     enable_thinking: true,
+    web_access: true,
   },
 };
 
 const SAVE_DELAY_MS = 500;
+/** Where the slider for the longest reply starts when Automatic is turned off. */
+const FIRST_REPLY_LIMIT = 8192;
+
+const CUT_OFF_TEXT = {
+  limit: "The reply stopped at its longest length.",
+  context: "The reply stopped because the model's context is full. Start a new chat, or load it with a longer context.",
+};
 
 const IMAGE_SHAPES = ["Square", "Wide", "Tall"] as const;
 type ImageShape = (typeof IMAGE_SHAPES)[number];
@@ -143,6 +157,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   model,
   onPickModel,
   onBrowse,
+  onBrowseImages,
   onCancelLoad,
   onRetryLoad,
   onPickOtherGpu,
@@ -348,6 +363,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
       reasoning: null,
       metrics: null,
       attachments: attached,
+      steps: [],
       created_at: new Date().toISOString(),
     };
     setChat({ ...target, messages: isRetry ? kept : [...kept, own] });
@@ -356,7 +372,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
       setFiles([]);
     }
     setFailure(null);
-    setLive({ chatId, content: "", reasoning: "", status: "" });
+    setLive({ chatId, content: "", reasoning: "", status: "", steps: [] });
     followBottom.current = true;
 
     const append = (key: "content" | "reasoning") => (delta: string) =>
@@ -379,6 +395,15 @@ export const ChatView: React.FC<ChatViewProps> = ({
           onStatus: (status) => setLive((prev) => (prev ? { ...prev, status } : prev)),
           onDeltaContent: append("content"),
           onDeltaReasoning: append("reasoning"),
+          onStep: (index, step) =>
+            setLive((prev) => {
+              if (!prev) return prev;
+              const steps = [...prev.steps];
+              steps[index] = step;
+              // What comes after a search is a new paragraph, as in the stored reply.
+              const close = (text: string) => (text.trim() ? `${text.trimEnd()}\n\n` : "");
+              return { ...prev, steps, content: close(prev.content), reasoning: close(prev.reasoning) };
+            }),
           onMetrics: () => undefined,
           onDone: () => undefined,
           onError: (message) => setFailure({ chatId, message }),
@@ -415,6 +440,12 @@ export const ChatView: React.FC<ChatViewProps> = ({
         {model.provider ? `Online, from ${model.place}.` : `Ready on ${model.place}.`}{" "}
         {model.createsImages ? "Describe an image below." : "Type a message below."}
       </p>
+      {model.imageNote && (
+        <div className="mx-auto mt-4 max-w-md space-y-3">
+          <p className="text-warn">{model.imageNote}</p>
+          <Button onClick={onBrowseImages}>Show models that create images</Button>
+        </div>
+      )}
     </div>
   );
 
@@ -629,6 +660,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   </div>
                 ) : (
                   <div key={m.id} className="group">
+                    <WebSteps steps={m.steps} />
                     {(m.content || m.reasoning) && (
                       <MarkdownMessage content={m.content} reasoning={m.reasoning} />
                     )}
@@ -644,6 +676,16 @@ export const ChatView: React.FC<ChatViewProps> = ({
                             }
                       }
                     />
+                    {m.metrics?.cut_off && (
+                      <div className="mt-2.5 flex items-center gap-3 text-sm">
+                        <p className="text-warn">{CUT_OFF_TEXT[m.metrics.cut_off]}</p>
+                        {m.metrics.cut_off === "limit" && m === lastMessage && ready && !live && (
+                          <Button onClick={() => void send({ text: "Continue where you stopped." })}>
+                            Continue
+                          </Button>
+                        )}
+                      </div>
+                    )}
                     <div className="mt-1.5 flex h-7 items-center text-xs text-dim">
                       {m.metrics && <MetricsLine metrics={m.metrics} />}
                       <div className="ml-1.5 flex opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100">
@@ -670,7 +712,12 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 </p>
               )}
               {liveHere && !(liveHere.status && !liveHere.content) && (
-                <MarkdownMessage content={liveHere.content} reasoning={liveHere.reasoning} isStreaming />
+                <div>
+                  <WebSteps steps={liveHere.steps} />
+                  {!(liveHere.steps.some((s) => s.running) && !liveHere.content && !liveHere.reasoning) && (
+                    <MarkdownMessage content={liveHere.content} reasoning={liveHere.reasoning} isStreaming />
+                  )}
+                </div>
               )}
               {!liveHere && (failureHere || lastMessage?.role === "user") && (
                 <div className="flex items-center gap-3 text-sm">
@@ -695,6 +742,12 @@ export const ChatView: React.FC<ChatViewProps> = ({
         </div>
 
         <div className="shrink-0 px-6 pb-4 pt-2">
+          {model.imageNote && messages.length > 0 && (
+            <div className="mx-auto mb-2 flex max-w-3xl items-center gap-3">
+              <p className="text-warn">{model.imageNote}</p>
+              <Button onClick={onBrowseImages}>Show models that do</Button>
+            </div>
+          )}
           <div className="mx-auto max-w-3xl rounded-2xl border border-line-strong bg-card p-2 focus-within:border-accent">
             {files.length > 0 && (
               <ComposerFiles
@@ -746,6 +799,16 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 className="max-h-[200px] min-h-6 flex-1 resize-none bg-transparent py-1 text-sm leading-5 outline-none placeholder:text-dim"
                 style={{ outline: "none" }}
               />
+              {!model.createsImages && !model.imageNote && (
+                <IconButton
+                  label={config.params.web_access ? "Web access is on" : "Web access is off"}
+                  aria-pressed={config.params.web_access}
+                  onClick={() => changeParams({ web_access: !config.params.web_access })}
+                  className={config.params.web_access ? "!text-link" : ""}
+                >
+                  <Globe className="size-4" />
+                </IconButton>
+              )}
               {model.createsImages && files.length === 0 && (
                 <Select
                   aria-label="Image shape"
@@ -796,7 +859,31 @@ export const ChatView: React.FC<ChatViewProps> = ({
           {model.provider?.kind !== "anthropic" && (
             <NumberRow label="Temperature" help="Higher is more varied" value={config.params.temperature} min={0} max={2} step={0.05} onChange={(v) => changeParams({ temperature: v })} />
           )}
-          <NumberRow label="Longest reply (tokens)" value={config.params.max_tokens} min={256} max={32768} step={256} onChange={(v) => changeParams({ max_tokens: v })} />
+          <Row label="Reply length" help="Automatic lets the model finish">
+            <Select
+              aria-label="Reply length"
+              value={config.params.max_tokens === null ? "auto" : "limit"}
+              onChange={(e) =>
+                changeParams({ max_tokens: e.target.value === "auto" ? null : FIRST_REPLY_LIMIT })
+              }
+              className="!w-28"
+            >
+              <option value="auto">Automatic</option>
+              <option value="limit">Limited</option>
+            </Select>
+          </Row>
+          {config.params.max_tokens !== null && (
+            <NumberRow label="Longest reply (tokens)" value={config.params.max_tokens} min={256} max={32768} step={256} onChange={(v) => changeParams({ max_tokens: v })} />
+          )}
+          {!model.createsImages && !model.imageNote && (
+            <Row label="Web access" help="The model can search the web and read pages">
+              <Toggle
+                label="Web access"
+                checked={config.params.web_access}
+                onChange={(v) => changeParams({ web_access: v })}
+              />
+            </Row>
+          )}
           {model.provider?.kind !== "anthropic" && (
             <NumberRow label="Top P" value={config.params.top_p} min={0.05} max={1} step={0.05} onChange={(v) => changeParams({ top_p: v })} />
           )}

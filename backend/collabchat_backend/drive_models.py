@@ -25,6 +25,7 @@ from collabchat_backend.image_models import (
     IMAGE_MODELS,
     REPO_PREFIX,
     get_image_model,
+    image_note,
 )
 from collabchat_backend.remote_jobs import download_script, run_remote_job
 from collabchat_backend.schemas import (
@@ -72,6 +73,7 @@ class DriveModelManager:
             engine_manager.status.model_path if engine_manager.status.state == "running" else None
         )
         for m in models:
+            m.image_note = image_note(m.repo_id)
             if (
                 staged_path
                 and m.drive_path == staged_path

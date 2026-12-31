@@ -20,6 +20,7 @@ import { AgentsView } from "./views/AgentsView";
 import { ChatView } from "./views/ChatView";
 import { DeveloperView } from "./views/DeveloperView";
 import { DiscoverView } from "./views/DiscoverView";
+import type { HubFilter } from "./lib/api";
 import { ModelsView } from "./views/ModelsView";
 import { RuntimeView } from "./views/RuntimeView";
 import { SettingsView } from "./views/SettingsView";
@@ -34,9 +35,14 @@ const Workspace: React.FC = () => {
   const app = useAppState();
   const { attempt, confirm, notify } = useFeedback();
   const [view, setView] = useState<View>("chat");
+  const [discoverFilter, setDiscoverFilter] = useState<HubFilter>("all");
   const { active, chooseOnline } = useActiveModel(app);
   const [target, setTarget] = useState<LoadTarget | null>(null);
   const [place, setPlace] = useState<ModelPlace>("colab");
+  const openDiscover = (filter: HubFilter = "all") => {
+    setDiscoverFilter(filter);
+    setView("discover");
+  };
   // The last load, to repeat it as it was or on another GPU.
   const [lastLoad, setLastLoad] = useState<{ req: LoadModelRequest; hub: HubPick | null } | null>(null);
   const [ejecting, setEjecting] = useState(false);
@@ -177,7 +183,7 @@ const Workspace: React.FC = () => {
       <div className="flex min-h-0 flex-1">
         <NavRail
           view={view}
-          onChange={setView}
+          onChange={(next) => (next === "discover" ? openDiscover() : setView(next))}
           agentsWaiting={waiting.length > 0}
           activeDownloads={app.downloads.filter(isActiveDownload).length}
           needsAttention={app.auth !== null && app.auth.overall_status !== "ready"}
@@ -191,7 +197,8 @@ const Workspace: React.FC = () => {
               onPickModel={pickModel}
               onRetryLoad={retry && (() => void load(retry.req, retry.hub))}
               onPickOtherGpu={pickOtherGpu}
-              onBrowse={() => setView("discover")}
+              onBrowse={() => openDiscover()}
+              onBrowseImages={() => openDiscover("images")}
               onCancelLoad={() => void eject()}
               onOpenSettings={openSettings}
             />
@@ -204,11 +211,12 @@ const Workspace: React.FC = () => {
                 setPlace("colab");
                 setTarget({ driveId, hub: null });
               }}
-              onBrowse={() => setView("discover")}
+              onBrowse={() => openDiscover()}
             />
           )}
           {view === "discover" && (
             <DiscoverView
+              initialFilter={discoverFilter}
               app={app}
               onRun={(hub) => setTarget({ driveId: null, hub })}
               onShowDownloads={() => setView("models")}
@@ -260,7 +268,7 @@ const Workspace: React.FC = () => {
           onClose={() => setTarget(null)}
           onBrowse={() => {
             setTarget(null);
-            setView("discover");
+            openDiscover();
           }}
           onLoad={async (req) => {
             const busy = isLoading(app.engine) || app.engine?.state === "running";

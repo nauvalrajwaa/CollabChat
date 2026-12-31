@@ -6,6 +6,9 @@ listed here. All of them are open to download without accepting a licence first.
 
 from __future__ import annotations
 
+import re
+from collections.abc import Iterable
+
 from collabchat_backend.schemas import ImageModel, ImageModelPart
 
 # Marks an image model where a Hugging Face repository id is expected, and its folder on Drive.
@@ -18,6 +21,12 @@ _QWEN3_4B = ImageModelPart(
     filename="Qwen3-4B-Q4_K_M.gguf",
     size_bytes=2_497_281_312,
 )
+
+# Published next to image models, these load and chat but create no images.
+_PROMPT_WRITER = re.compile(r"[-_]pup\b|prompt[-_]?(upsampl|enhanc|rewrit|expan)", re.I)
+# "TE" only in capitals: in small letters it is the code for Telugu.
+_TEXT_ENCODER = re.compile(r"(?i:text[-_]?encoder)|[-_]TE\b")
+PROMPT_WRITER_NOTE = "This model writes prompts for an image model. It does not create images."
 
 IMAGE_MODELS: tuple[ImageModel, ...] = (
     ImageModel(
@@ -40,6 +49,39 @@ IMAGE_MODELS: tuple[ImageModel, ...] = (
                 option="--vae",
                 repo_id="Comfy-Org/flux2-klein-4B",
                 filename="split_files/vae/flux2-vae.safetensors",
+                size_bytes=336_211_292,
+            ),
+        ],
+    ),
+    ImageModel(
+        id="flux3-image-klein",
+        name="FLUX.3 Image klein",
+        author="Black Forest Labs",
+        license="FLUX Kommunity License",
+        description=(
+            "Creates and edits the most detailed images here. Describe the whole scene, since a "
+            "few words give a plain picture. The license is free for personal use and for "
+            "businesses with less than 5 million US dollars a year."
+        ),
+        can_edit=True,
+        steps=16,
+        parts=[
+            ImageModelPart(
+                option="--diffusion-model",
+                repo_id="AtomicChat/FLUX-3-Image-Klein-GGUF",
+                filename="FLUX-3-Image-Klein-AD-Q5_K.gguf",
+                size_bytes=4_436_515_808,
+            ),
+            ImageModelPart(
+                option="--llm",
+                repo_id="AtomicChat/FLUX-3-Image-Klein-GGUF",
+                filename="text_encoders/Qwen3-VL-4B-Instruct-Q8_0.gguf",
+                size_bytes=4_280_406_272,
+            ),
+            ImageModelPart(
+                option="--vae",
+                repo_id="AtomicChat/FLUX-3-Image-Klein-GGUF",
+                filename="vae/ae.safetensors",
                 size_bytes=336_211_292,
             ),
         ],
@@ -74,6 +116,16 @@ IMAGE_MODELS: tuple[ImageModel, ...] = (
 def get_image_model(model_id: str) -> ImageModel | None:
     """Look up an image model by its prefixed id, such as `image:flux2-klein-4b`."""
     return next((m for m in IMAGE_MODELS if REPO_PREFIX + m.id == model_id), None)
+
+
+def image_note(repo_id: str | None, tags: Iterable[str] = ()) -> str | None:
+    """What to tell the user about a model that only helps an image model; None for others."""
+    text = " ".join([repo_id or "", *tags])
+    if _PROMPT_WRITER.search(text):
+        return PROMPT_WRITER_NOTE
+    if _TEXT_ENCODER.search(text):
+        return "This is only the text encoder of an image model. It does not create images."
+    return None
 
 
 def build_sd_server_command(

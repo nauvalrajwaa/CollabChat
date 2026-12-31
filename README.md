@@ -4,9 +4,10 @@ Aplikasi macOS untuk menjalankan LLM di GPU Google Colab milik Anda (T4, L4, G4,
 
 ## Fitur
 
-- **Chat** dengan Markdown, rumus, kode, dan isi "Thoughts" dari model yang bernalar.
+- **Chat** dengan Markdown, rumus, kode, dan isi "Thoughts" dari model yang bernalar. Panjang balasan tidak dibatasi kecuali Anda mengaturnya.
+- **Akses web di chat**: model bisa mencari di web dan membuka halaman atau PDF, tanpa API key. Nyalakan atau matikan dengan ikon globe di kotak pesan. Kata pencarian dikirim dari Mac ini ke mesin pencari umum.
 - **Lampiran**: gambar, audio, video, dan dokumen (PDF, Word, teks). App hanya mengirim jenis yang bisa dibaca model yang aktif, dan memberi tahu bila tidak bisa.
-- **Membuat gambar**: FLUX.2 klein (juga mengedit gambar) dan Z-Image Turbo, di GPU Colab. Buka Discover, lalu Image creation.
+- **Membuat gambar**: FLUX.2 klein dan FLUX.3 Image klein (keduanya juga mengedit gambar) serta Z-Image Turbo, di GPU Colab. Buka Discover, lalu Image creation. Untuk FLUX.3, tulis deskripsi adegan yang lengkap.
 - **Model online**: pakai API key sendiri dari OpenAI, Anthropic, Google Gemini, OpenRouter, Groq, Mistral, DeepSeek, xAI, Together AI, atau server lain yang kompatibel. Key disimpan di Keychain macOS.
 - **Agents**: Claude Desktop, Antigravity, Claude Code, dan app MCP lain bisa memakai GPU Colab lewat CollabChat, dengan persetujuan Anda di app.
 - **Discover**: cari model di Hugging Face (termasuk Unsloth). Untuk chat, agent, atau dokumen panjang, app menyarankan versi, GPU, dan context yang paling hemat, serta menampilkan context terpanjang yang muat di tiap GPU.
@@ -45,7 +46,7 @@ Agent bisa menyalakan dan menghentikan VM, menjalankan Python atau perintah term
 
 Persetujuan ini berlaku untuk agent yang masuk lewat CollabChat. Agent yang punya terminal sendiri di Mac ini tetap bisa menjalankan perintah `colab` langsung.
 
-**Terminal, tool, dan skill.** Model hanya meminta sebuah tool; aplikasi agent yang menjalankannya. Pilih model bertanda "Calls tools" dengan setelan **Agents** (context 64K), lalu hubungkan ke app agent lewat alamat di layar Agents. Chat di dalam CollabChat sendiri tidak menjalankan tool.
+**Terminal, tool, dan skill.** Model hanya meminta sebuah tool; aplikasi agent yang menjalankannya. Pilih model bertanda "Calls tools" dengan setelan **Agents** (context 64K), lalu hubungkan ke app agent lewat alamat di layar Agents. Chat di dalam CollabChat sendiri hanya punya pencarian web dan pembaca halaman, tanpa terminal.
 
 **VM baru selalu kosong.** App memasang mesinnya lagi secara otomatis di setiap VM baru. Selama VM itu masih menyala, mesin dan model yang sudah ada dipakai ulang.
 

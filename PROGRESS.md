@@ -1,5 +1,12 @@
 # PROGRESS.md — CollabChat
 
+## 2027-01-01 - Balasan panjang, akses web di chat, model gambar
+- Balasan terpotong: batas bawaan 2.048 token ikut terpakai "thinking". Kini tanpa batas; thinking di llama.cpp paling banyak separuh sisa ruang. Chat lama dengan batas 2.048 ikut dilepas.
+- Baru `web_tools.py`: `web_search` (ddgs, tanpa API key) dan `open_page`, berjalan di Mac, dengan sakelar globe. Alamat jaringan lokal ditolak; hanya alamat dari user, pencarian, atau halaman yang dibuka.
+- "Empty reply" FLUX-3 "pup": itu model teks penulis prompt, jawabannya tertahan di reasoning. Kini tampil, dan app menyebut bahwa model itu tidak membuat gambar. FLUX.3 Image klein ditambahkan ke Image creation.
+- Uji nyata di T4 (Qwen3.5-9B, pup IQ4_XS, FLUX.3): cerita 2.425 token selesai, harga emas dan Wikipedia cocok dengan halamannya, gambar ~60 detik, 8,3 GB. VM dimatikan. Edit gambar FLUX.3, vLLM, dan provider online dengan tool BELUM diuji nyata.
+- 187 pytest dan 5 tes Electron lulus; app terpasang di /Applications.
+
 ## 2026-12-31 - GPU di atas T4: permintaan VM ditulis ulang, API resmi Colab
 - Koreksi catatan di bawah: 503 bukan selalu berarti GPU habis. Jalur CLI diputus Google setelah 30 detik (issue google-colab-cli 273, 282, 398). Di akun ini L4 lancar sampai 15 Des, lalu 503 pada 24 Des; G4 dan A100 503 pada 31 Des. H100 tidak termasuk paket.
 - Baru `vm_request.py`: satu permintaan, lalu 60 detik mencari VM yang datang terlambat (dilaporkan bisa tetap berbayar). L4 ke atas memakai API resmi (`colaboratory.googleapis.com`) bila Settings berisi ID project Google Cloud.

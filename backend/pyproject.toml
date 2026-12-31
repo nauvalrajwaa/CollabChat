@@ -5,10 +5,12 @@ description = "CollabChat FastAPI sidecar orchestrating google-colab-cli, Google
 requires-python = ">=3.12"
 dependencies = [
     "aiosqlite>=0.20.0",
+    "ddgs>=9.16.3",
     "fastapi>=0.115.0",
     "google-colab-cli>=0.8.1",
     "httpx>=0.28.0",
     "huggingface-hub>=0.27.0",
+    "lxml>=6.2.1",
     "mcp>=2.4.1",
     "pydantic>=2.10.0",
     "pydantic-settings>=2.7.0",

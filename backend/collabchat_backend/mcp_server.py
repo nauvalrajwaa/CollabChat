@@ -133,9 +133,13 @@ class AppConnection:
     async def _answer(self, body: dict[str, Any]) -> str:
         reply = await self.request("POST", "/v1/chat/completions", body=body, timeout=1800.0)
         choice = reply["choices"][0]
-        answer = choice["message"].get("content") or ""
+        message = choice["message"]
+        answer = message.get("content") or ""
         if choice.get("finish_reason") == "length":
             answer += "\n\n[Cut off at max_tokens, which includes the model's thinking.]"
+        elif not answer.strip():
+            # Some models answer without ever closing their thinking.
+            answer = message.get("reasoning_content") or "[The model returned an empty reply.]"
         return answer
 
     async def follow(self, call_id: str) -> str:

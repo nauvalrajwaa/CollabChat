@@ -12,6 +12,8 @@ export interface ActiveModel {
   ready: boolean;
   inputs: MediaKind[];
   createsImages: boolean;
+  /** Set for a model that belongs to an image model but creates no images. */
+  imageNote: string | null;
   engine: EngineType | null;
   provider: Provider | null;
   /** The provider's id for the model; null on a GPU. */
@@ -50,6 +52,7 @@ export function useActiveModel(app: AppState): {
         ready: app.connected,
         inputs: choice.model.inputs,
         createsImages: choice.model.creates_images,
+        imageNote: null,
         engine: null,
         provider,
         providerModelId: choice.model.id,
@@ -61,6 +64,7 @@ export function useActiveModel(app: AppState): {
       ready: engine?.state === "running" && engine.tunnel_connected,
       inputs: engine?.inputs ?? [],
       createsImages: engine?.creates_images ?? false,
+      imageNote: engine?.image_note ?? null,
       engine: engine?.engine ?? null,
       provider: null,
       providerModelId: null,

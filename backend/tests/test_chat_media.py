@@ -6,19 +6,14 @@ import base64
 import json
 import shutil
 import subprocess
-import threading
-from collections.abc import Iterator
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 import httpx
-import keyring
 import pytest
 from pypdf import PdfWriter
 
-from collabchat_backend import attachments, chat, engine_manager
-from collabchat_backend import main as main_mod
+from collabchat_backend import attachments, chat
 from collabchat_backend.config import settings
 from collabchat_backend.db import db
 from collabchat_backend.providers import (
@@ -28,122 +23,18 @@ from collabchat_backend.providers import (
     error_text,
     providers,
 )
-from collabchat_backend.schemas import EngineStatus, ProviderModel
+from collabchat_backend.schemas import ProviderModel
+from tests.fake_api import API_KEY, FakeApi, new_chat, run_engine, send, sse, text_reply
 
 _PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
 )
-_KEY = "test-key-for-the-local-fake-server"
-
-
-class FakeApi:
-    """A model API on this Mac that records requests and plays back prepared answers."""
-
-    def __init__(self) -> None:
-        self.requests: list[tuple[str, dict[str, str], bytes]] = []
-        self.answers: dict[str, list[tuple[int, str]]] = {}
-        api = self
-
-        class Handler(BaseHTTPRequestHandler):
-            def _reply(self) -> None:
-                body = self.rfile.read(int(self.headers.get("content-length") or 0))
-                api.requests.append((self.path, dict(self.headers.items()), body))
-                queue = api.answers[self.path.split("?")[0]]
-                status, text = queue.pop(0) if len(queue) > 1 else queue[0]
-                self.send_response(status)
-                self.end_headers()
-                self.wfile.write(text.encode())
-
-            do_GET = do_POST = _reply
-
-            def log_message(self, *_: Any) -> None:
-                pass
-
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.port = self.server.server_address[1]
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-
-    def json_bodies(self, path: str) -> list[dict[str, Any]]:
-        return [json.loads(body) for p, _, body in self.requests if p == path]
-
-
-def _sse(*events: dict[str, Any]) -> str:
-    return "".join(f"data: {json.dumps(e)}\n\n" for e in events) + "data: [DONE]\n\n"
-
-
-def _text_reply(text: str) -> str:
-    return _sse(
-        {"choices": [{"delta": {"content": text}}]},
-        {"choices": [{"delta": {}, "finish_reason": "stop"}]},
-        {"choices": [], "usage": {"prompt_tokens": 5, "completion_tokens": 2}},
-    )
-
-
-@pytest.fixture
-def api() -> Iterator[FakeApi]:
-    fake = FakeApi()
-    yield fake
-    fake.server.shutdown()
-
-
-@pytest.fixture
-def keychain(monkeypatch: pytest.MonkeyPatch) -> dict[tuple[str, str], str]:
-    stored: dict[tuple[str, str], str] = {}
-
-    def delete(service: str, user: str) -> None:
-        if (service, user) not in stored:
-            raise keyring.errors.PasswordDeleteError("not found")
-        del stored[service, user]
-
-    monkeypatch.setattr(keyring, "get_password", lambda s, u: stored.get((s, u)))
-    monkeypatch.setattr(keyring, "set_password", lambda s, u, p: stored.update({(s, u): p}))
-    monkeypatch.setattr(keyring, "delete_password", delete)
-    return stored
-
-
-@pytest.fixture
-async def client(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, keychain: dict[tuple[str, str], str]
-) -> Any:
-    monkeypatch.setattr(db, "db_path", tmp_path / "test.sqlite3")
-    monkeypatch.setattr(settings, "data_dir", tmp_path)
-    await db.init()
-    transport = httpx.ASGITransport(app=main_mod.app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as c:
-        yield c
-
-
-def _run_engine(monkeypatch: pytest.MonkeyPatch, port: int, **fields: Any) -> None:
-    status = EngineStatus(
-        state="running",
-        model_name="local",
-        tunnel_connected=True,
-        tunnel_local_port=port,
-        gpu="T4",
-        **{"engine": "llama.cpp", **fields},
-    )
-    monkeypatch.setattr(engine_manager.engine_manager, "status", status)
 
 
 async def _upload(client: httpx.AsyncClient, name: str, data: bytes) -> dict[str, Any]:
     resp = await client.post("/api/attachments", params={"name": name}, content=data)
     assert resp.status_code == 200, resp.text
     return resp.json()
-
-
-async def _new_chat(client: httpx.AsyncClient) -> str:
-    return (await client.post("/api/chats", json={})).json()["id"]
-
-
-async def _send(client: httpx.AsyncClient, chat_id: str, **body: Any) -> dict[str, Any]:
-    """Send a message and return the last payload of each event type."""
-    resp = await client.post(f"/api/chats/{chat_id}/messages/stream", json={"content": "", **body})
-    assert resp.status_code == 200, resp.text
-    events: dict[str, Any] = {}
-    for block in resp.text.strip().split("\n\n"):
-        name, data = block.split("\n", 1)
-        events[name.removeprefix("event: ")] = json.loads(data.removeprefix("data: "))
-    return events
 
 
 # ---------- Attachments ----------
@@ -202,14 +93,14 @@ async def test_unusable_files_are_refused_with_a_reason(client: httpx.AsyncClien
 async def test_image_and_document_reach_the_model(
     client: httpx.AsyncClient, api: FakeApi, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _run_engine(monkeypatch, api.port, inputs=["image", "video"])
-    api.answers["/v1/chat/completions"] = [(200, _text_reply("A dot"))]
-    chat_id = await _new_chat(client)
+    run_engine(monkeypatch, api.port, inputs=["image", "video"])
+    api.answers["/v1/chat/completions"] = [(200, text_reply("A dot"))]
+    chat_id = await new_chat(client)
     image = await _upload(client, "a.png", _PNG)
     note = await _upload(client, "note.txt", b"secret word: plum")
     video = await _upload(client, "clip.mp4", b"video bytes")
 
-    events = await _send(
+    events = await send(
         client,
         chat_id,
         content="What is this?",
@@ -224,8 +115,8 @@ async def test_image_and_document_reach_the_model(
     assert sent[2]["text"].endswith("What is this?")
 
     # A model without vision still gets the conversation, with a note in place of the image.
-    _run_engine(monkeypatch, api.port)
-    await _send(client, chat_id, content="And now?")
+    run_engine(monkeypatch, api.port)
+    await send(client, chat_id, content="And now?")
     first = api.json_bodies("/v1/chat/completions")[1]["messages"][1]["content"]
     assert "Attached image a.png, which you cannot open" in first
 
@@ -236,9 +127,9 @@ async def test_image_and_document_reach_the_model(
 async def test_new_attachment_the_model_cannot_open_is_an_error(
     client: httpx.AsyncClient, api: FakeApi, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _run_engine(monkeypatch, api.port)
+    run_engine(monkeypatch, api.port)
     image = await _upload(client, "a.png", _PNG)
-    events = await _send(client, await _new_chat(client), attachment_ids=[image["id"]])
+    events = await send(client, await new_chat(client), attachment_ids=[image["id"]])
     assert events["error"]["message"] == "local cannot open images. Choose a model that can."
     assert api.requests == []
 
@@ -246,11 +137,11 @@ async def test_new_attachment_the_model_cannot_open_is_an_error(
 async def test_files_go_away_with_their_messages(
     client: httpx.AsyncClient, api: FakeApi, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _run_engine(monkeypatch, api.port, inputs=["image"])
-    api.answers["/v1/chat/completions"] = [(200, _text_reply("ok"))]
-    chat_id = await _new_chat(client)
+    run_engine(monkeypatch, api.port, inputs=["image"])
+    api.answers["/v1/chat/completions"] = [(200, text_reply("ok"))]
+    chat_id = await new_chat(client)
     sent, waiting = await _upload(client, "a.png", _PNG), await _upload(client, "b.png", _PNG)
-    await _send(client, chat_id, attachment_ids=[sent["id"]])
+    await send(client, chat_id, attachment_ids=[sent["id"]])
 
     await client.delete(f"/api/chats/{chat_id}")
     assert (await client.get(f"/api/attachments/{sent['id']}")).status_code == 404
@@ -266,12 +157,12 @@ async def test_files_go_away_with_their_messages(
 async def test_image_model_creates_and_edits_images(
     client: httpx.AsyncClient, api: FakeApi, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _run_engine(monkeypatch, api.port, engine="sd.cpp", creates_images=True, inputs=["image"])
+    run_engine(monkeypatch, api.port, engine="sd.cpp", creates_images=True, inputs=["image"])
     result = json.dumps({"data": [{"b64_json": base64.b64encode(_PNG).decode()}]})
     api.answers["/v1/images/generations"] = api.answers["/v1/images/edits"] = [(200, result)]
-    chat_id = await _new_chat(client)
+    chat_id = await new_chat(client)
 
-    events = await _send(client, chat_id, content="A red fox!", image_size="1216x832")
+    events = await send(client, chat_id, content="A red fox!", image_size="1216x832")
     assert events["status"]["message"] == "Creating the image"
     image = events["done"]["attachments"][0]
     assert (image["kind"], image["name"]) == ("image", "A red fox.png")
@@ -280,14 +171,14 @@ async def test_image_model_creates_and_edits_images(
     assert (body["prompt"], body["size"]) == ("A red fox!", "1216x832")
 
     source = await _upload(client, "a.png", _PNG)
-    events = await _send(client, chat_id, content="Make it blue", attachment_ids=[source["id"]])
+    events = await send(client, chat_id, content="Make it blue", attachment_ids=[source["id"]])
     assert events["status"]["message"] == "Changing the image"
     form = api.requests[-1][2]
     stored = attachments.file_path((await db.get_attachments([source["id"]]))[0]).read_bytes()
     assert b"Make it blue" in form and stored in form and b'name="image[]"' in form
 
     # Generating again replaces the image and deletes the old file.
-    await _send(client, chat_id, regenerate_from_message_id=events["done"]["id"])
+    await send(client, chat_id, regenerate_from_message_id=events["done"]["id"])
     assert len(list(settings.attachments_dir.iterdir())) == 3
 
 
@@ -309,9 +200,9 @@ async def test_provider_key_stays_in_the_keychain(
     api.answers["/v1/chat/completions"] = [
         (400, '{"error": {"message": "Use \'max_completion_tokens\' instead"}}'),
         (400, '{"error": {"message": "Unsupported value: \'temperature\'"}}'),
-        (200, _text_reply("Hi")),
+        (200, text_reply("Hi")),
     ]
-    request = {"name": "Mine", "base_url": f"http://127.0.0.1:{api.port}/v1/", "api_key": _KEY}
+    request = {"name": "Mine", "base_url": f"http://127.0.0.1:{api.port}/v1/", "api_key": API_KEY}
     refused = await client.post("/api/providers", json=request)
     assert refused.status_code == 400
     assert "did not accept the API key" in refused.json()["detail"]
@@ -320,25 +211,27 @@ async def test_provider_key_stays_in_the_keychain(
 
     added = await client.post("/api/providers", json=request)
     provider_id = added.json()["id"]
-    assert list(keychain.values()) == [_KEY]
-    assert _KEY not in added.text
-    assert _KEY.encode() not in db.db_path.read_bytes()
+    assert list(keychain.values()) == [API_KEY]
+    assert API_KEY not in added.text
+    assert API_KEY.encode() not in db.db_path.read_bytes()
     models = (await client.get(f"/api/providers/{provider_id}/models")).json()
     assert [m["id"] for m in models] == ["small"]
 
     # Works without any VM, and settings that the model rejects are left out.
     target = {"provider_id": provider_id, "provider_model": "small"}
-    events = await _send(client, await _new_chat(client), content="Hello", **target)
+    events = await send(
+        client, await new_chat(client), content="Hello", params={"max_tokens": 900}, **target
+    )
     assert events["done"]["content"] == "Hi"
     assert events["done"]["metrics"]["model_id"] == "small"
     final = api.json_bodies("/v1/chat/completions")[-1]
     assert "temperature" not in final and "max_tokens" not in final
-    assert final["max_completion_tokens"] == 2048
-    assert api.requests[-1][1]["Authorization"] == f"Bearer {_KEY}"
+    assert final["max_completion_tokens"] == 900
+    assert api.requests[-1][1]["Authorization"] == f"Bearer {API_KEY}"
 
     assert (await client.delete(f"/api/providers/{provider_id}")).status_code == 200
     assert keychain == {}
-    events = await _send(client, await _new_chat(client), content="Hello", **target)
+    events = await send(client, await new_chat(client), content="Hello", **target)
     assert "was removed" in events["error"]["message"]
 
 
@@ -357,7 +250,7 @@ async def test_claude_uses_its_own_api(client: httpx.AsyncClient, api: FakeApi) 
     api.answers["/v1/messages"] = [
         (
             200,
-            _sse(
+            sse(
                 {"type": "message_start", "message": {"usage": {"input_tokens": 9}}},
                 {
                     "type": "content_block_delta",
@@ -378,13 +271,13 @@ async def test_claude_uses_its_own_api(client: httpx.AsyncClient, api: FakeApi) 
             "name": "Anthropic",
             "kind": "anthropic",
             "base_url": f"http://127.0.0.1:{api.port}/v1",
-            "api_key": _KEY,
+            "api_key": API_KEY,
         },
     )
     target = {"provider_id": added.json()["id"], "provider_model": "claude-test"}
     image = await _upload(client, "a.png", _PNG)
-    events = await _send(
-        client, await _new_chat(client), content="What?", attachment_ids=[image["id"]], **target
+    events = await send(
+        client, await new_chat(client), content="What?", attachment_ids=[image["id"]], **target
     )
     done = events["done"]
     assert (done["content"], done["reasoning"]) == ("A dot", "hm")
@@ -392,7 +285,7 @@ async def test_claude_uses_its_own_api(client: httpx.AsyncClient, api: FakeApi) 
 
     path, headers, body = api.requests[-1]
     sent = json.loads(body)
-    assert headers["x-api-key"] == _KEY
+    assert headers["x-api-key"] == API_KEY
     assert headers["anthropic-version"] == "2026-10-21"
     assert "temperature" not in sent and "top_p" not in sent
     assert sent["max_tokens"] == 9000  # limited to what the model can write
@@ -404,27 +297,27 @@ async def test_claude_uses_its_own_api(client: httpx.AsyncClient, api: FakeApi) 
 async def test_reply_cut_off_by_an_error_is_kept(
     client: httpx.AsyncClient, api: FakeApi, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _run_engine(monkeypatch, api.port)
+    run_engine(monkeypatch, api.port)
     api.answers["/v1/chat/completions"] = [
         (
             200,
-            _sse(
+            sse(
                 {"choices": [{"delta": {"content": "Half"}}]}, {"error": {"message": "GPU is gone"}}
             ),
         ),
         (
             200,
-            _sse({"choices": [{"delta": {"reasoning_content": "x"}, "finish_reason": "length"}]}),
+            sse({"choices": [{"delta": {"reasoning_content": "x"}, "finish_reason": "length"}]}),
         ),
     ]
-    chat_id = await _new_chat(client)
-    events = await _send(client, chat_id, content="Hello")
+    chat_id = await new_chat(client)
+    events = await send(client, chat_id, content="Hello")
     assert "GPU is gone" in events["error"]["message"]
     messages = (await client.get(f"/api/chats/{chat_id}")).json()["messages"]
     assert [m["content"] for m in messages] == ["Hello", "Half"]
 
-    events = await _send(client, chat_id, content="Again")
-    assert "used up the reply length" in events["error"]["message"]
+    events = await send(client, chat_id, content="Again", params={"max_tokens": 1})
+    assert "reached the longest reply" in events["error"]["message"]
 
 
 @pytest.mark.parametrize(

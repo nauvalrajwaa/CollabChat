@@ -37,6 +37,7 @@ const FILTERS: { value: HubFilter; label: string }[] = [
 
 interface DiscoverViewProps {
   app: AppState;
+  initialFilter: HubFilter;
   onRun: (pick: HubPick) => void;
   onShowDownloads: () => void;
 }
@@ -110,7 +111,8 @@ const Detail: React.FC<{
   gpu: GpuTier;
   onRun: (pick: HubPick) => void;
   onShowDownloads: () => void;
-}> = ({ repoId, app, gpu, onRun, onShowDownloads }) => {
+  onShowImageModels: () => void;
+}> = ({ repoId, app, gpu, onRun, onShowDownloads, onShowImageModels }) => {
   const { attempt, notify } = useFeedback();
   const [detail, setDetail] = useState<HubRepoDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -215,6 +217,13 @@ const Detail: React.FC<{
           Model page
         </Button>
       </div>
+
+      {summary.image_note && (
+        <div className="flex items-center justify-between gap-4 rounded-lg border border-line bg-card px-4 py-2.5">
+          <p className="text-warn">{summary.image_note}</p>
+          <Button onClick={onShowImageModels}>Show models that do</Button>
+        </div>
+      )}
 
       {choices.length > 0 && !failed && (
         <Recommendation
@@ -386,9 +395,9 @@ const ImageModelDetail: React.FC<{
   );
 };
 
-export const DiscoverView: React.FC<DiscoverViewProps> = ({ app, onRun, onShowDownloads }) => {
+export const DiscoverView: React.FC<DiscoverViewProps> = ({ app, initialFilter, onRun, onShowDownloads }) => {
   const [query, setQuery] = useState("");
-  const [filter, setFilter] = useState<HubFilter>("all");
+  const [filter, setFilter] = useState(initialFilter);
   const [gpuChoice, setGpuChoice] = useState<GpuTier | null>(null);
   const [results, setResults] = useState<HubModelSummary[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -541,6 +550,10 @@ export const DiscoverView: React.FC<DiscoverViewProps> = ({ app, onRun, onShowDo
             gpu={gpu}
             onRun={onRun}
             onShowDownloads={onShowDownloads}
+            onShowImageModels={() => {
+              setQuery("");
+              setFilter("images");
+            }}
           />
         ) : (
           results !== null && <Empty title="Select a model to see its files" />

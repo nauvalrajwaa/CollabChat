@@ -12,6 +12,7 @@ import logging
 import re
 import uuid
 from pathlib import Path
+from typing import BinaryIO
 
 from pypdf import PdfReader
 from pypdf.errors import PyPdfError
@@ -123,7 +124,8 @@ async def _convert_audio(source: Path, target_base: Path) -> Path:
     return target
 
 
-def _pdf_text(source: Path) -> str:
+def pdf_text(source: Path | BinaryIO) -> str:
+    """The text of a PDF. Raises AttachmentError if it has none."""
     try:
         with PdfReader(source) as reader:
             text = "\n\n".join(page.extract_text() for page in reader.pages)
@@ -137,7 +139,7 @@ def _pdf_text(source: Path) -> str:
 async def _extract_text(source: Path, target_base: Path) -> Path:
     ext = source.suffix.lower().lstrip(".")
     if ext == "pdf":
-        text = await asyncio.to_thread(_pdf_text, source)
+        text = await asyncio.to_thread(pdf_text, source)
     elif ext in _RICH_TEXT:
         text = await _run("/usr/bin/textutil", "-convert", "txt", "-stdout", str(source))
     else:
