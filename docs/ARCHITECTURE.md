@@ -29,6 +29,11 @@ Audited directly from `colab_cli/auth.py`, `colab_cli/common.py`, `colab_cli/com
 | **Google Drive Mount (`dfs_ephemeral`)** | Colab `credentials-propagation` hook for FUSE `/content/drive` | **Per-VM runtime (~12–24h or ~90m idle)** | **No** | Google asks for approval once for every new VM (seen in live tests). CollabChat intercepts `unauthorized_redirect_uri`, opens the in-app **Drive Consent Modal**, then polls with `dryrun=true` and continues as soon as the approval is there. Downloads prefer a running VM that already has Drive, which avoids another approval. |
 | **Colab VM Runtime** | Assigned T4 / L4 / G4 / A100 / H100 / CPU VM | **~12h standard / ~24h Pro+ / ~90m idle** | No | Protected by **Auto-Idle Shutdown Watchdog** and **Electron Quit Guard** to prevent Compute Unit leakage. |
 
+### Asking for a VM (`vm_request.py`)
+
+- **Like the CLI** (`colab.research.google.com/tun/m/assign`): needs no setup, but Google cuts the request off after 30 s with HTTP 503. The app asks once, then looks for 60 s whether the VM arrives anyway, and takes it over so that it does not run unnoticed.
+- **Official Colab API** (`colaboratory.googleapis.com/v1beta/runtimes`): used for L4 and better once Settings has the ID of a Google Cloud project with that API turned on. It returns an operation that the app waits for, up to 2 minutes. Whatever goes wrong, the app deletes the runtime by the ID it chose. The VM is then matched by URL in the CLI's list, so everything else treats both kinds alike.
+
 ## 3. Inference Engines & Hybrid Drive Storage
 
 - **`llama.cpp` (`llama-server`)**:

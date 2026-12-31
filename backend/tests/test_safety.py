@@ -26,6 +26,7 @@ from collabchat_backend.config import settings
 from collabchat_backend.db import Database, db
 from collabchat_backend.drive_models import DriveModelManager
 from collabchat_backend.engine_manager import EngineManager
+from collabchat_backend.errors import GpuUnavailableError
 from collabchat_backend.event_bus import event_bus
 from collabchat_backend.openai_proxy import StandaloneOpenAIServer
 from collabchat_backend.schemas import (
@@ -446,18 +447,17 @@ async def test_old_database_gains_the_vision_file_column(tmp_path: Path) -> None
     assert stored is not None and stored.mmproj_filename == "mmproj-F16.gguf"
 
 
-@pytest.mark.parametrize("status", [502, 503, 504])
 async def test_no_free_gpu_is_explained_and_names_the_gpu(
-    temp_db: Database, monkeypatch: pytest.MonkeyPatch, status: int
+    temp_db: Database, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def assign(*_: Any, **__: Any) -> None:
-        response = SimpleNamespace(status_code=status)
-        raise cb_mod.ColabRequestError("POST https://colab.example/assign", None, response)
+    def request_vm(*_: Any) -> None:
+        raise GpuUnavailableError("G4", "Google has no G4 free right now.")
 
     bridge = ColabBridge()
     monkeypatch.setattr(bridge, "_load_credentials_non_interactive", lambda: (object(), None))
     monkeypatch.setattr(cb_mod, "AuthorizedSession", lambda _creds: None)
-    monkeypatch.setattr(cb_mod, "Client", lambda *_, **__: SimpleNamespace(assign=assign))
+    monkeypatch.setattr(cb_mod, "Client", lambda *_, **__: None)
+    monkeypatch.setattr(cb_mod, "request_vm", request_vm)
     monkeypatch.setattr(cb_mod, "colab_state", SimpleNamespace(settings_store=None))
 
     async def no_sessions() -> SessionsListResponse:

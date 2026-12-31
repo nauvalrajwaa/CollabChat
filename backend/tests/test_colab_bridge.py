@@ -37,7 +37,7 @@ async def test_verify_all_permissions_and_expiration_matrix(
     monkeypatch.setattr(
         bridge,
         "_fetch_consumption_sync",
-        lambda _creds: SimpleNamespace(
+        lambda _creds: cb_mod._AccountUsage(
             paid_compute_units_balance=634.59,
             consumption_rate_hourly=4.82,
             assignments_count=1,
@@ -83,14 +83,16 @@ async def test_get_usage_computes_hours_by_gpu(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(
         bridge,
         "_fetch_consumption_sync",
-        lambda _creds: SimpleNamespace(
+        lambda _creds: cb_mod._AccountUsage(
             paid_compute_units_balance=100.0,
             consumption_rate_hourly=0.0,
             assignments_count=0,
+            eligible_gpus=["T4", "L4"],
         ),
     )
     usage = await bridge.get_usage()
     assert usage.balance == 100.0
+    assert usage.eligible_gpus == ["T4", "L4"]
     assert usage.estimated_hours_by_gpu["CPU"] == 1000.0
     assert usage.estimated_hours_by_gpu["T4"] == round(100.0 / GPU_CATALOG["T4"].est_cu_per_hour, 1)
     assert usage.estimated_hours_by_gpu["L4"] == round(100.0 / 4.82, 1)

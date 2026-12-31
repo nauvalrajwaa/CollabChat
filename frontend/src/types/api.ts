@@ -82,6 +82,8 @@ export interface UsageInfo {
   rate_hourly: number;
   active_assignments: number;
   estimated_hours_by_gpu: Record<string, number>;
+  /** GPUs in the user's Colab plan; null if unknown. */
+  eligible_gpus: string[] | null;
   fetched_at: string;
   error: string | null;
 }
@@ -533,6 +535,8 @@ export interface AppSettingsModel {
   theme: "dark" | "light";
   /** Reuse a T4's prepared GPU code through Drive. */
   keep_gpu_code: boolean;
+  /** Google Cloud project with the Colab API turned on, or empty. */
+  cloud_project: string;
   agent_permissions: AgentPermissions;
 }
 

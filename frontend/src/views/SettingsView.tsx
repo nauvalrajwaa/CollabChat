@@ -6,11 +6,13 @@ import type {
   PermissionCheckItem,
   StorageMode,
 } from "../types/api";
-import { completeOAuth, generateSshKey, logoutAuth, startOAuth, updateSettings } from "../lib/api";
+import { checkOfficialApi, completeOAuth, generateSshKey, logoutAuth, startOAuth, updateSettings } from "../lib/api";
 import { formatRelativeTime, openExternal, type Tone } from "../lib/format";
 import type { AppState } from "../lib/useAppState";
 import { ProvidersSection } from "../components/ProvidersSection";
 import { Button, Dot, Input, Modal, PageHeader, Row, Section, Segmented, Select, Toggle, useFeedback } from "../components/ui";
+
+const COLAB_API_PAGE = "https://console.cloud.google.com/apis/library/colaboratory.googleapis.com";
 
 const STATUS_TONE: Record<PermissionCheckItem["status"], Tone> = {
   ok: "ok",
@@ -83,6 +85,9 @@ export const SettingsView: React.FC<{ app: AppState }> = ({ app }) => {
   const [folder, setFolder] = useState("");
   const savedFolder = settings?.drive_models_subpath ?? "";
   useEffect(() => setFolder(savedFolder), [savedFolder]);
+  const [project, setProject] = useState("");
+  const savedProject = settings?.cloud_project ?? "";
+  useEffect(() => setProject(savedProject), [savedProject]);
 
   const run = async (id: string, work: () => Promise<unknown>) => {
     setBusy(id);
@@ -118,6 +123,14 @@ export const SettingsView: React.FC<{ app: AppState }> = ({ app }) => {
     if (next) app.setSettings(next);
     return next;
   };
+
+  const saveProject = () =>
+    run("project", async () => {
+      const next = await save({ cloud_project: project.trim() });
+      if (!next?.cloud_project) return;
+      const { gpus } = await checkOfficialApi();
+      notify(`The Colab API works. It offers you ${gpus.join(", ")}.`, "ok");
+    });
 
   const actionFor = (item: PermissionCheckItem): React.ReactNode => {
     if (item.id === auth?.oauth2.id) {
@@ -191,6 +204,28 @@ export const SettingsView: React.FC<{ app: AppState }> = ({ app }) => {
               {actionFor(c)}
             </Row>
           ))}
+          <Row
+            label="Google Cloud project"
+            help="Optional, but can get you an L4, G4 or A100 more often, because the official Colab API waits longer for one. Turn on the Colab API in a project of yours, then enter the project's ID here."
+          >
+            <Button onClick={() => void attempt(() => openExternal(COLAB_API_PAGE))}>Open Google Cloud</Button>
+            <Input
+              aria-label="Google Cloud project ID"
+              placeholder="Project ID"
+              value={project}
+              onChange={(e) => setProject(e.target.value)}
+              className="!w-48"
+            />
+            {(project.trim() !== "" || savedProject !== "") && (
+              <Button
+                busy={busy === "project"}
+                disabled={!/^([a-z][a-z0-9-]{4,28}[a-z0-9])?$/.test(project.trim())}
+                onClick={() => void saveProject()}
+              >
+                {project.trim() === savedProject ? "Check" : "Save"}
+              </Button>
+            )}
+          </Row>
         </Section>
 
         {auth && (

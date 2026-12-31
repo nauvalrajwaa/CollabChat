@@ -22,6 +22,8 @@ from urllib.parse import quote
 import httpx
 
 from collabchat_backend.config import settings
+from collabchat_backend.db import db
+from collabchat_backend.errors import ColabBridgeError, GpuUnavailableError
 from collabchat_backend.event_bus import event_bus, utc_now_iso
 from collabchat_backend.gpu_catalog import GPU_CATALOG
 from collabchat_backend.schemas import (
@@ -55,26 +57,26 @@ try:
     )
     from colab_cli.auto_update import get_app_version
     from colab_cli.client import (
-        Accelerator,
         Client,
         ColabRequestError,
-        PostAssignmentResponse,
         Prod,
-        TooManyAssignmentsError,
+        Shape,
     )
     from colab_cli.commands.automation import (
         _parse_propagation_response,
         _send_colab_reply,
         drive_propagation_failure_message,
     )
-    from colab_cli.commands.session import resolve_runtime_options
     from colab_cli.common import state as colab_state
+    from colab_cli.consumption import CcuInfo, consumption_user_info_from_tunnel
     from colab_cli.runtime import ColabRuntime
     from colab_cli.state import SessionState
     from colab_cli.utils import get_status_code
     from google.auth.transport.requests import AuthorizedSession, Request
     from google.oauth2.credentials import Credentials
     from google_auth_oauthlib.flow import InstalledAppFlow
+
+    from collabchat_backend.vm_request import eligible_gpus, request_vm
 
     _COLAB_CLI_IMPORT_ERROR: str | None = None
 except Exception as exc:  # pragma: no cover - defensive fallback if colab_cli is unavailable
@@ -91,20 +93,13 @@ except Exception as exc:  # pragma: no cover - defensive fallback if colab_cli i
     LEGACY_TOKEN_PATH = os.path.expanduser("~/.config/colab-cli/token.json")
 
 
-class ColabBridgeError(RuntimeError):
-    """Actionable error raised by ColabBridge operations."""
-
-
-class GpuUnavailableError(ColabBridgeError):
-    """Google could not provide this kind of VM right now, although the request was fine."""
-
-    def __init__(self, gpu: GpuTier, status: int) -> None:
-        self.gpu = gpu
-        super().__init__(
-            f"Google Colab could not provide a {gpu} VM right now (HTTP {status}). This usually "
-            "means that all of them are in use, and it has nothing to do with the model. "
-            "Try again later or choose another GPU."
-        )
+@dataclass(frozen=True)
+class _AccountUsage:
+    paid_compute_units_balance: float
+    consumption_rate_hourly: float
+    assignments_count: int
+    # GPUs in the user's Colab plan; None if Google did not say.
+    eligible_gpus: list[str] | None = None
 
 
 @dataclass
@@ -534,9 +529,16 @@ class ColabBridge:
         )
 
     @staticmethod
-    def _fetch_consumption_sync(creds: Any) -> Any:
+    def _fetch_consumption_sync(creds: Any) -> _AccountUsage:
         client = Client(Prod(), AuthorizedSession(creds))
-        return client.get_consumption_user_info()
+        raw = client._issue_request(f"{client.colab_domain}/tun/m/ccu-info", schema=dict)
+        info = consumption_user_info_from_tunnel(CcuInfo.model_validate(raw))
+        return _AccountUsage(
+            paid_compute_units_balance=info.paid_compute_units_balance,
+            consumption_rate_hourly=info.consumption_rate_hourly,
+            assignments_count=info.assignments_count,
+            eligible_gpus=raw.get("eligibleGpus"),
+        )
 
     async def start_oauth_flow(self) -> OAuthStartResponse:
         """Start an in-app copy-paste Google OAuth2 InstalledAppFlow."""
@@ -697,6 +699,7 @@ class ColabBridge:
             rate_hourly=rate_hourly,
             active_assignments=active_assignments,
             estimated_hours_by_gpu=hours_by_gpu,
+            eligible_gpus=info.eligible_gpus,
             fetched_at=fetched_at,
         )
 
@@ -798,8 +801,13 @@ class ColabBridge:
             raise ColabBridgeError(err or "Google OAuth2 sign-in required before creating a VM.")
 
         session_name = (name or f"{settings.default_session_prefix}-{uuid.uuid4().hex[:6]}").strip()
-        gpu_arg = None if gpu == "CPU" else gpu.lower()
-        variant, accelerator, shape = resolve_runtime_options(gpu=gpu_arg, high_mem=high_mem)
+        shape = (
+            Shape.HIGH_RAM if high_mem and GPU_CATALOG[gpu].supports_high_mem else Shape.STANDARD
+        )
+        project = (await db.get_settings()).cloud_project
+
+        variant = "DEFAULT" if gpu == "CPU" else "GPU"
+        accelerator = "NONE" if gpu == "CPU" else gpu
 
         def _assign() -> SessionState:
             client = Client(
@@ -808,55 +816,27 @@ class ColabBridge:
                 settings_store=colab_state.settings_store,
             )
             colab_state._client = client
-            try:
-                res = client.assign(
-                    uuid.uuid4(),
-                    variant=variant,
-                    accelerator=accelerator,
-                    shape=shape,
-                )
-            except TooManyAssignmentsError as exc:
-                raise ColabBridgeError(
-                    "Too many active Colab sessions or capacity limit reached. Stop an unused VM first."
-                ) from exc
-            except ColabRequestError as exc:
-                status = get_status_code(exc)
-                if status == 400 and accelerator != Accelerator.NONE:
-                    raise ColabBridgeError(
-                        f"Colab rejected accelerator '{accelerator.value}'. Check account tier/quota or pick T4/CPU."
-                    ) from exc
-                if status in (502, 503, 504):
-                    # The Colab client has already tried four times within 70 seconds.
-                    raise GpuUnavailableError(gpu, status) from exc
-                raise ColabBridgeError(f"Colab allocation failed (HTTP {status}): {exc}") from exc
-
-            if isinstance(res, PostAssignmentResponse):
-                proxy = res.runtime_proxy_info
-                endpoint = res.endpoint
-            else:
-                proxy = res.runtime_proxy_info
-                endpoint = res.endpoint
-
+            vm = request_vm(client, gpu, shape, project)
             s = SessionState(
                 name=session_name,
-                token=proxy.token,
-                url=proxy.url,
-                endpoint=endpoint,
-                token_expires_at=proxy.expires_at(),
-                variant=variant.value,
-                accelerator=accelerator.value,
-                machine_shape=shape.name,
+                token=vm.proxy.token,
+                url=vm.proxy.url,
+                endpoint=vm.endpoint,
+                token_expires_at=vm.proxy.expires_at(),
+                variant=variant,
+                accelerator=accelerator,
+                machine_shape=vm.shape.name,
             )
             colab_state.store.add(s)
-            self._drive_mounted_by_endpoint[endpoint] = False
+            self._drive_mounted_by_endpoint[vm.endpoint] = False
             colab_state._sessions = None
             colab_state.history.log_event(
                 session_name,
                 "session_created",
                 {
-                    "endpoint": endpoint,
-                    "variant": variant.value,
-                    "accelerator": accelerator.value,
+                    "endpoint": vm.endpoint,
+                    "variant": variant,
+                    "accelerator": accelerator,
                     "machine_shape": s.machine_shape,
                 },
             )
@@ -869,6 +849,18 @@ class ColabBridge:
             f"Provisioned Colab VM '{created.name}' ({gpu}, shape={created.machine_shape})",
         )
         return self._to_session_info(created)
+
+    async def check_official_api(self) -> list[str]:
+        """The GPUs the official Colab API offers this account. Starts no VM."""
+        self._ensure_cli_available()
+        project = (await db.get_settings()).cloud_project
+        if not project:
+            raise ColabBridgeError("Enter the ID of a Google Cloud project first.")
+        creds, err = await asyncio.to_thread(self._load_credentials_non_interactive)
+        if creds is None:
+            raise ColabBridgeError(err or "Google sign-in required.")
+        client = Client(Prod(), AuthorizedSession(creds))
+        return await asyncio.to_thread(eligible_gpus, client, project)
 
     async def allocate_session(
         self, name: str | None = None, gpu: GpuTier = "L4", high_mem: bool = False
@@ -1179,9 +1171,7 @@ class ColabBridge:
                     return False
 
                 msg_id = deserialize_msg.get("metadata", {}).get("colab_msg_id")
-                url = (
-                    f"{colab_state.client.colab_domain}/tun/m/credentials-propagation/{s.endpoint}"
-                )
+                url = f"{Prod().domain}/tun/m/credentials-propagation/{s.endpoint}"
                 params = {
                     "authuser": "0",
                     "authtype": "dfs_ephemeral",

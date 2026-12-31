@@ -102,6 +102,8 @@ class UsageInfo(BaseModel):
     rate_hourly: float
     active_assignments: int
     estimated_hours_by_gpu: dict[str, float] = Field(default_factory=dict)
+    # GPUs in the user's Colab plan; None if unknown.
+    eligible_gpus: list[str] | None = None
     fetched_at: str
     error: str | None = None
 
@@ -706,6 +708,8 @@ class AppSettingsModel(BaseModel):
     hf_token_set: bool = False
     theme: Literal["dark", "light"] = "dark"
     keep_gpu_code: bool = True
+    # Project with the Colab API turned on; empty means that VMs are asked for like the CLI does.
+    cloud_project: str = ""
     # Requests of agents that need no question. Everything not listed is asked.
     agent_permissions: dict[AgentPermission, Literal["ask", "allow"]] = Field(default_factory=dict)
 
@@ -723,4 +727,5 @@ class UpdateAppSettingsRequest(BaseModel):
     hf_token: str | None = None
     theme: Literal["dark", "light"] | None = None
     keep_gpu_code: bool | None = None
+    cloud_project: str | None = Field(default=None, pattern=r"^([a-z][a-z0-9-]{4,28}[a-z0-9])?$")
     agent_permissions: dict[AgentPermission, Literal["ask", "allow"]] | None = None

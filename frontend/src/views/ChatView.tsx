@@ -428,6 +428,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
             Choose another GPU
           </Button>
           {onRetryLoad && <Button onClick={onRetryLoad}>Try again</Button>}
+          {app.settings?.cloud_project === "" && failed.unavailable_gpu !== "T4" && (
+            <Button onClick={onOpenSettings}>Set up the Colab API</Button>
+          )}
         </div>
       </div>
     ) : (

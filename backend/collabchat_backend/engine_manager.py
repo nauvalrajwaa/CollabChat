@@ -606,7 +606,7 @@ class EngineManager:
         if not req.auto_create_session:
             raise ColabBridgeError("No matching active Colab session found.")
 
-        self._set_state("provisioning", f"Requesting a {req.gpu} from Colab")
+        self._set_state("provisioning", f"Asking Google for {req.gpu}")
         created = await colab_bridge.allocate_session(gpu=req.gpu, high_mem=req.high_mem)
         self.status.gpu = created.accelerator
         return created.name

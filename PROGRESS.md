@@ -1,5 +1,11 @@
 # PROGRESS.md — CollabChat
 
+## 2026-12-31 - GPU di atas T4: permintaan VM ditulis ulang, API resmi Colab
+- Koreksi catatan di bawah: 503 bukan selalu berarti GPU habis. Jalur CLI diputus Google setelah 30 detik (issue google-colab-cli 273, 282, 398). Di akun ini L4 lancar sampai 15 Des, lalu 503 pada 24 Des; G4 dan A100 503 pada 31 Des. H100 tidak termasuk paket.
+- Baru `vm_request.py`: satu permintaan, lalu 60 detik mencari VM yang datang terlambat (dilaporkan bisa tetap berbayar). L4 ke atas memakai API resmi (`colaboratory.googleapis.com`) bila Settings berisi ID project Google Cloud.
+- Uji nyata di app terpasang: A100 lewat jalur lama ditolak, tanpa VM terlambat; T4 siap dalam 6 detik lalu dimatikan. API resmi BELUM diuji nyata (butuh project user), begitu juga Qwen4 di A100.
+- Tes mount Drive ternyata membaca Keychain asli; sudah diisolasi. 160 pytest dan 5 tes Electron lulus; app terpasang di /Applications.
+
 ## 2026-12-31 - GPU tidak tersedia (HTTP 503) dan taksiran memori Qwen4
 - Sebab laporan user: Google tidak memberi G4 (503, dua kali; client Colab sudah mencoba 4x per permintaan). App kini menjelaskannya dan menawarkan GPU lain yang muat, plus "Try again".
 - Taksiran memori salah untuk model dengan tabel per layer: 20,3 dari 55,3 GiB Qwen4-35B-A3B Q8_0 tidak masuk GPU. Kini A100 muat sampai 87K context. Gemma 4 E4B 128K: 10,4 menjadi 7,7 GiB, nyata 7,3.

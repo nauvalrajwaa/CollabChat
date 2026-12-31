@@ -274,6 +274,15 @@ async def colab_usage() -> UsageInfo:
     return await colab_bridge.get_usage()
 
 
+@app.get("/api/colab/official-api")
+async def colab_official_api() -> dict[str, list[str]]:
+    """Check the user's Google Cloud project, and list the GPUs it gives access to."""
+    try:
+        return {"gpus": await colab_bridge.check_official_api()}
+    except ColabBridgeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.get("/api/colab/sessions", response_model=SessionsListResponse)
 async def colab_sessions() -> SessionsListResponse:
     return await colab_bridge.list_sessions()

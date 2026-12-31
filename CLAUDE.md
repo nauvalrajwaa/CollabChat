@@ -15,7 +15,7 @@ More context: `PROJECT.md` (goal, architecture, decisions), `docs/ARCHITECTURE.m
 - Test data apart from the real one: set `COLLABCHAT_DATA_DIR`
 
 ## Layout
-- `backend/collabchat_backend/`: `chat` (all replies, per API format), `providers` (API keys, online models), `attachments`, `image_models`, `colab_bridge` (auth, VMs, Drive mount), `engine_manager` (load, idle guard), `remote_jobs` (scripts that run on the VM), `drive_models` (downloads, library), `drive_layout` (folders on Drive), `gpu_code` (compiled T4 kernels on Drive), `ssh_tunnel`, `openai_proxy`, `hf_hub`, `llama_release`, `db`; for agents: `mcp_server` (separate stdio process), `agent_api`, `agents` (approval), `agent_actions`, `agent_clients` (other apps' config files); for recommendations: `model_shape` (reads GGUF/config), `model_plan` (memory, context, picks)
+- `backend/collabchat_backend/`: `chat` (all replies, per API format), `providers` (API keys, online models), `attachments`, `image_models`, `colab_bridge` (auth, VMs, Drive mount), `vm_request` (asks Google for a VM), `engine_manager` (load, idle guard), `remote_jobs` (scripts that run on the VM), `drive_models` (downloads, library), `drive_layout` (folders on Drive), `gpu_code` (compiled T4 kernels on Drive), `ssh_tunnel`, `openai_proxy`, `hf_hub`, `llama_release`, `db`; for agents: `mcp_server` (separate stdio process), `agent_api`, `agents` (approval), `agent_actions`, `agent_clients` (other apps' config files); for recommendations: `model_shape` (reads GGUF/config), `model_plan` (memory, context, picks)
 - `frontend/src/`: `App.tsx`, `lib/useAppState.ts` (all server state, SSE), `lib/activeModel.ts` (which model answers), `components/ui.tsx` (shared controls), `views/`
 - `electron/`: `main.cjs` (window, menu, quit guard), `backend.cjs` (sidecar process)
 
@@ -29,7 +29,7 @@ More context: `PROJECT.md` (goal, architecture, decisions), `docs/ARCHITECTURE.m
 - Agent calls must answer within ~45 s, because Claude Desktop drops slower ones. Longer work goes on under a `call_id`.
 - `mcp_server` speaks MCP on stdout, so never print there.
 - Test the Agents screen with a fake `HOME`; Connect edits the real Claude Desktop and Antigravity settings.
-- HTTP 502-504 from Colab's `assign` means that Google has no such GPU free. It is raised as `GpuUnavailableError`, and the UI offers another GPU.
+- Google cuts off the CLI's way of asking for a VM after 30 s (HTTP 502-504), often before an L4 or better is ready, and the VM may still start. `vm_request` asks once and looks for a late VM; never retry in a loop. With a Google Cloud project set, it uses the official Colab API.
 - VMs cost compute units. After a live test, confirm that no VM is running.
 - Tests must patch colab_cli's `_store` and `_history`, or they touch the user's real session file.
 - The packaged app must not write into itself (this breaks the signature), so Python runs with `PYTHONDONTWRITEBYTECODE`.

@@ -735,6 +735,11 @@ export function clearOpenAIServerLogs(): Promise<{ ok: boolean }> {
 
 // ---------- Settings ----------
 
+/** Checks the saved Google Cloud project and lists the GPUs it gives access to. Starts no VM. */
+export function checkOfficialApi(): Promise<{ gpus: string[] }> {
+  return requestJson<{ gpus: string[] }>("/api/colab/official-api");
+}
+
 export function getSettings(): Promise<AppSettingsModel> {
   return requestJson<AppSettingsModel>("/api/settings");
 }
@@ -752,6 +757,7 @@ export function updateSettings(payload: {
   hf_token?: string;
   theme?: "dark" | "light";
   keep_gpu_code?: boolean;
+  cloud_project?: string;
   agent_permissions?: AgentPermissions;
 }): Promise<AppSettingsModel> {
   return requestJson<AppSettingsModel>("/api/settings", {

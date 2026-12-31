@@ -71,12 +71,11 @@ function pickGpu(gpus: GpuSpec[], sizeGb: number, preferred: GpuTier): GpuTier {
 function otherGpu(
   gpus: GpuSpec[],
   option: PlanOption | null,
-  unavailable: GpuTier,
   wanted: number
 ): GpuTier | null {
   if (!option) return null;
   const fits = gpus
-    .filter((g) => g.id !== unavailable && longestContext(option, g.id) > 0)
+    .filter((g) => longestContext(option, g.id) > 0)
     .sort((a, b) => a.est_cu_per_hour - b.est_cu_per_hour);
   const reaches = fits.find((g) => longestContext(option, g.id) >= wanted);
   const most = [...fits].sort((a, b) => longestContext(option, b.id) - longestContext(option, a.id))[0];
@@ -118,9 +117,13 @@ export const LoadDialog: React.FC<LoadDialogProps> = ({
   const pick = pickFor(plan, purpose);
 
   const [chosenGpu, setChosenGpu] = useState<GpuTier | null>(null);
-  const suggested = pick?.gpu ?? pickGpu(gpus, sizeGb, preferred);
+  const inPlan = (id: GpuTier) => usage?.eligible_gpus?.includes(id) ?? true;
+  const offered = gpus.filter((g) => inPlan(g.id));
+  const suggested = pick?.gpu ?? pickGpu(offered, sizeGb, preferred);
   const instead =
-    unavailableGpu === suggested ? otherGpu(gpus, option, unavailableGpu, PURPOSE_CONTEXT[purpose]) : null;
+    unavailableGpu === suggested || !inPlan(suggested)
+      ? otherGpu(offered.filter((g) => g.id !== unavailableGpu), option, PURPOSE_CONTEXT[purpose])
+      : null;
   const gpu = chosenGpu ?? instead ?? suggested;
   const spec = gpus.find((g) => g.id === gpu);
   const [chosenContext, setChosenContext] = useState<number | null>(null);
@@ -294,13 +297,16 @@ export const LoadDialog: React.FC<LoadDialogProps> = ({
                   type="button"
                   role="radio"
                   aria-checked={g.id === gpu}
+                  disabled={!inPlan(g.id)}
                   title={`${g.name}. ${f.hint}.`}
                   onClick={() => setChosenGpu(g.id)}
-                  className={`rounded-lg border px-2.5 py-2 text-left ${g.id === gpu ? "border-accent bg-accent/10" : "border-line hover:bg-hover"}`}
+                  className={`rounded-lg border px-2.5 py-2 text-left disabled:opacity-50 ${g.id === gpu ? "border-accent bg-accent/10" : "border-line hover:bg-hover"}`}
                 >
                   <div className="font-medium">{g.id}</div>
                   <div className="text-xs text-dim">{Math.round(g.vram_gb)} GB</div>
-                  {g.id === unavailableGpu ? (
+                  {!inPlan(g.id) ? (
+                    <Badge>Not in plan</Badge>
+                  ) : g.id === unavailableGpu ? (
                     <Badge tone="warn">None free</Badge>
                   ) : reach > 0 ? (
                     <Badge tone="ok">{formatContext(reach)} context</Badge>
