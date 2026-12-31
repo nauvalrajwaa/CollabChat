@@ -34,11 +34,13 @@ export const DriveConsentModal: React.FC<DriveConsentModalProps> = ({
   const completing = busy || prompt.status === "completing";
   return (
     <Modal
-      title="Allow Colab to use your Google Drive"
+      title={prompt.optional ? "Start faster with Google Drive?" : "Allow Colab to use your Google Drive"}
       onClose={() => void run(() => onCancel(prompt.request_id))}
       footer={
         <>
-          <Button onClick={() => void run(() => onCancel(prompt.request_id))}>Cancel</Button>
+          <Button onClick={() => void run(() => onCancel(prompt.request_id))}>
+            {prompt.optional ? "Skip" : "Cancel"}
+          </Button>
           <Button
             kind={opened ? "default" : "primary"}
             onClick={() => {
@@ -62,8 +64,11 @@ export const DriveConsentModal: React.FC<DriveConsentModalProps> = ({
     >
       <div className="space-y-3">
         <p>
-          Your models are stored in your Drive, so the Colab VM needs access to it. Google asks for
-          this once for every new VM. After you approve, CollabChat continues by itself.
+          {prompt.optional
+            ? "A new T4 spends about four minutes preparing its GPU code. CollabChat keeps the result in your Drive, so with access to it the next start takes far less time. Your model is loading meanwhile."
+            : "Your models are stored in your Drive, so the Colab VM needs access to it."}{" "}
+          Google asks for this once for every new VM. After you approve, CollabChat continues by
+          itself.
         </p>
         {prompt.expected_email && (
           <p>

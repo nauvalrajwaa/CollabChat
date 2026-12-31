@@ -16,6 +16,13 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any, Literal
 
 from collabchat_backend.colab_bridge import ColabBridgeError, colab_bridge
+from collabchat_backend.drive_layout import (
+    APP_FOLDER,
+    DRIVE_ROOT,
+    ENGINES_FOLDER,
+    GUIDE,
+    OLD_ENGINES_FOLDER,
+)
 
 JOB_DIR = "/tmp/collabchat_jobs"
 WORK_DIR = "/content"
@@ -111,6 +118,18 @@ def copy_file(src, dst, on_bytes):
     finally:
         if os.path.exists(part):
             os.unlink(part)
+
+def write_guide(folder, text):
+    """Explain the app's folder to the user, who sees it in Google Drive."""
+    path = os.path.join(folder, "README.txt")
+    try:
+        with open(path) as f:
+            if f.read() == text:
+                return
+    except OSError:
+        pass
+    with open(path, "w") as f:
+        f.write(text)
 
 def fetch(asset, label):
     path = os.path.join("/tmp", asset["name"])
@@ -305,7 +324,7 @@ import glob, re, shutil, subprocess, tarfile
 
 BIN = CFG["bin_dir"]
 SERVER = os.path.join(BIN, "llama-server")
-VERSION_FILE = os.path.join(BIN, "cuda-version.json")
+BUILD_FILE = os.path.join(BIN, "build.json")
 
 def env():
     e = dict(os.environ)
@@ -337,8 +356,8 @@ def build_cuda(path):
 
 def installed_cuda():
     try:
-        with open(VERSION_FILE) as f:
-            return json.load(f)
+        with open(BUILD_FILE) as f:
+            return json.load(f)["cuda"]
     except (OSError, ValueError):
         return None
 
@@ -368,7 +387,19 @@ def install(archive):
             shutil.move(os.path.join(base, n), dst)
     shutil.rmtree(tmp, ignore_errors=True)
 
+def move_old_cache():
+    """Bring the archive from where the first versions of the app kept it."""
+    old, new = CFG["old_drive_cache"], CFG["drive_cache"]
+    try:
+        if os.path.isdir(old) and not os.path.exists(new):
+            os.makedirs(os.path.dirname(new), exist_ok=True)
+            os.replace(old, new)
+            os.rmdir(os.path.dirname(old))
+    except OSError as exc:
+        print(f"Could not tidy up the engines on Drive: {exc}", flush=True)
+
 def main():
+    move_old_cache()
     driver = driver_cuda()
     current = installed_cuda()
     found = devices() if current and current <= driver else ""
@@ -392,14 +423,16 @@ def main():
         found = devices()
     if not has_cuda(found):
         raise RuntimeError("llama.cpp installed but cannot see the GPU: " + found.strip()[-600:])
-    with open(VERSION_FILE, "w") as f:
-        json.dump(build_cuda(archive), f)
+    name = os.path.basename(archive).removesuffix(".tar.gz")
+    with open(BUILD_FILE, "w") as f:
+        json.dump({"name": name, "cuda": build_cuda(archive)}, f)
     if os.path.isdir(CFG["drive_root"]) and not from_cache:
         try:
             os.makedirs(CFG["drive_cache"], exist_ok=True)
             for old in glob.glob(os.path.join(CFG["drive_cache"], "llama-*.tar.gz")):
                 os.unlink(old)
             copy_file(archive, os.path.join(CFG["drive_cache"], os.path.basename(archive)), lambda n: None)
+            write_guide(CFG["app_folder"], CFG["guide"])
         except OSError as exc:
             print(f"Could not cache the engine on Drive: {exc}", flush=True)
     emit("done", source=os.path.basename(archive), devices=found.strip()[-400:])
@@ -478,7 +511,8 @@ run(main)
 """
 
 
-def _script(body: str, cfg: dict[str, Any]) -> str:
+def job_script(body: str, cfg: dict[str, Any]) -> str:
+    """A complete program for `run_remote_job`: shared helpers, settings as CFG, then `body`."""
     # repr() of the JSON keeps every user-supplied string inert inside the generated source.
     return f"{_SCRIPT_PRELUDE}\nCFG = json.loads({json.dumps(cfg)!r})\n{body}"
 
@@ -492,7 +526,7 @@ def download_script(
     When `scratch_dir` differs from `dest_dir`, each file is completed on local disk and then
     copied, which keeps partial downloads and random writes off the Drive mount.
     """
-    return _script(
+    return job_script(
         _DOWNLOAD_BODY,
         {
             "sources": [{"repo_id": repo_id, "files": files} for repo_id, files in sources],
@@ -504,7 +538,7 @@ def download_script(
 
 def stage_script(src: str, mmproj: str | None, drive_root: str, dest_root: str) -> str:
     """Copy a Drive model (all shards, plus its vision projector) to the VM's local disk."""
-    return _script(
+    return job_script(
         _STAGE_BODY,
         {"src": src, "mmproj": mmproj, "drive_root": drive_root, "dest_root": dest_root},
     )
@@ -515,18 +549,23 @@ def llama_install_script(
     *,
     bin_dir: str,
     ld_library_path: str,
-    drive_cache: str,
-    drive_root: str,
+    drive_cache: str = ENGINES_FOLDER,
+    old_drive_cache: str = OLD_ENGINES_FOLDER,
+    drive_root: str = DRIVE_ROOT,
+    app_folder: str = APP_FOLDER,
 ) -> str:
     """Install a CUDA llama-server build and prove that it can see the GPU."""
-    return _script(
+    return job_script(
         _LLAMA_BODY,
         {
             "builds": builds,
             "bin_dir": bin_dir,
             "ld_library_path": ld_library_path,
             "drive_cache": drive_cache,
+            "old_drive_cache": old_drive_cache,
             "drive_root": drive_root,
+            "app_folder": app_folder,
+            "guide": GUIDE,
             "cache_days": 14,
         },
     )
@@ -534,14 +573,14 @@ def llama_install_script(
 
 def sd_install_script(*, bin_dir: str, ld_library_path: str) -> str:
     """Install the stable-diffusion.cpp server, which makes the images."""
-    return _script(
+    return job_script(
         _SD_BODY, {"build": SD_BUILD, "bin_dir": bin_dir, "ld_library_path": ld_library_path}
     )
 
 
 def vllm_install_script() -> str:
     """Install vLLM on the VM when it is missing."""
-    return _script(_VLLM_BODY, {})
+    return job_script(_VLLM_BODY, {})
 
 
 def launch_code(

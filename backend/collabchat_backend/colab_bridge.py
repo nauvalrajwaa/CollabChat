@@ -916,6 +916,7 @@ class ColabBridge:
         if creds is None:
             raise ColabBridgeError(err or "Google OAuth2 sign-in required.")
 
+        await self.cancel_session_consents(name)
         session = colab_state.store.get(name)
         if session is not None and self._drive_mounted_by_endpoint.get(session.endpoint, True):
             # Unknown after an app restart, hence the default: the VM itself checks the mount.
@@ -1106,8 +1107,14 @@ class ColabBridge:
         session_name: str,
         path: str = "/content/drive",
         timeout_sec: int = 300,
+        *,
+        in_background: bool = False,
     ) -> MountDriveResponse:
-        """Mount Google Drive non-interactively, bridging dfs_ephemeral consent to UI if required."""
+        """Mount Google Drive non-interactively, bridging dfs_ephemeral consent to UI if required.
+
+        A kernel is blocked while Google waits for the user. `in_background` uses one of its own,
+        so that other work on the VM goes on meanwhile.
+        """
         self._ensure_cli_available()
         loop = asyncio.get_running_loop()
         outcome_future: asyncio.Future[MountDriveResponse] = loop.create_future()
@@ -1135,16 +1142,19 @@ class ColabBridge:
                 )
                 return
 
-            runtime = ColabRuntime(
-                s.url,
-                s.token,
-                session_name=s.name,
-                history=colab_state.history,
-                kernel_id=s.kernel_id,
-                session_id=s.session_id,
-                on_kernel_started=lambda kid: setattr(s, "kernel_id", kid),
-                on_session_started=lambda sid: setattr(s, "session_id", sid),
-            )
+            if in_background:
+                runtime = ColabRuntime(s.url, s.token, session_name=s.name)
+            else:
+                runtime = ColabRuntime(
+                    s.url,
+                    s.token,
+                    session_name=s.name,
+                    history=colab_state.history,
+                    kernel_id=s.kernel_id,
+                    session_id=s.session_id,
+                    on_kernel_started=lambda kid: setattr(s, "kernel_id", kid),
+                    on_session_started=lambda sid: setattr(s, "session_id", sid),
+                )
 
             def drivefs_hook(deserialize_msg: dict[str, Any], wsclient: Any) -> bool:
                 content = deserialize_msg.get("content", {})
@@ -1199,6 +1209,7 @@ class ColabBridge:
                         expected_email=self._last_known_email,
                         mount_path=path,
                         created_at=utc_now_iso(),
+                        optional=in_background,
                         status="waiting",
                         message="Approve Google Drive access in your browser.",
                     )
@@ -1288,7 +1299,8 @@ class ColabBridge:
                     stdin_hook=lambda _prompt: "",
                     timeout=float(timeout_sec),
                 )
-                colab_state.store.add(s)
+                if not in_background:
+                    colab_state.store.add(s)
                 combined_text = "".join(o.get("text", "") for o in outputs)
                 errors = [o for o in outputs if o.get("output_type") == "error"]
                 if errors or "MOUNT_MISSING" in combined_text:
@@ -1303,7 +1315,8 @@ class ColabBridge:
                 ok = False
                 err_msg = str(exc)
             finally:
-                runtime.stop(shutdown_kernel=False)
+                # Drive may depend on the kernel that connected it, so only a failed one can go.
+                runtime.stop(shutdown_kernel=in_background and not ok)
 
             if ok:
                 self._drive_mounted_by_endpoint[s.endpoint] = True
@@ -1374,6 +1387,10 @@ class ColabBridge:
         for request_id, pending in list(self._pending_consents.items()):
             if pending.prompt.session_name == session_name:
                 await self.cancel_drive_consent(request_id)
+
+    def is_mounting(self, session_name: str) -> bool:
+        """Whether Drive is being connected, or waits for the user's approval."""
+        return session_name in self._mount_tasks
 
     async def wait_for_mount_completion(
         self, session_name: str, timeout_sec: float = 300.0

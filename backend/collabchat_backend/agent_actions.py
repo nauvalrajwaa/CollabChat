@@ -337,6 +337,8 @@ async def _load_request(
         hf_mmproj_filename=projector.filename if projector else None,
         context_length=choice.context_length,
         max_model_len=choice.context_length,
+        # Code that agents run could then read the Drive, which is a question of its own.
+        auto_mount_drive=record is not None,
     )
 
 

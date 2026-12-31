@@ -65,7 +65,7 @@ def _run(script: str) -> tuple[dict, str]:
 
 
 async def test_job_reports_progress_env_and_result(vm: LocalVm) -> None:
-    script = remote_jobs._script(
+    script = remote_jobs.job_script(
         """
 def main():
     emit("progress", phase="x", done=1, total=2, pct=50.0, speed_mbps=1.0)
@@ -87,7 +87,7 @@ run(main)
 
 
 async def test_job_error_and_early_death_are_reported(vm: LocalVm) -> None:
-    failing = remote_jobs._script("def main():\n    raise ValueError('boom')\nrun(main)\n", {})
+    failing = remote_jobs.job_script("def main():\n    raise ValueError('boom')\nrun(main)\n", {})
     with pytest.raises(ColabBridgeError, match="ValueError: boom"):
         await remote_jobs.run_remote_job("s", failing, poll_sec=0.05)
     with pytest.raises(ColabBridgeError, match="last words"):
@@ -101,7 +101,7 @@ async def test_cancelling_a_job_kills_it_and_removes_partial_files(
 ) -> None:
     src, dst = tmp_path / "src.bin", tmp_path / "out" / "dst.bin"
     src.write_bytes(b"x" * 1000)
-    script = remote_jobs._script(
+    script = remote_jobs.job_script(
         """
 def main():
     copy_file(CFG["src"], CFG["dst"], lambda n: (emit("progress", phase="p"), time.sleep(60)))
@@ -218,7 +218,10 @@ def test_llama_install_requires_a_visible_gpu(
     name = "llama-b1-bin-ubuntu-cuda-12.8-x64.tar.gz"
     archive = _llama_archive(tmp_path / "rel", name, f"#!/bin/sh\necho '{device}'\n")
     drive = tmp_path / "drive"
-    drive.mkdir()
+    before = drive / "app" / "bin" / "llama-cpp"
+    before.mkdir(parents=True)
+    # Not a usable archive, so it has to be replaced.
+    (before / "llama-old.tar.gz").write_bytes(b"")
     asset = {"name": name, "url": archive.as_uri(), "size": archive.stat().st_size}
     # Left by an earlier install: it lists the GPU, but nothing says that it suits the driver.
     old = tmp_path / "bin" / "llama-server"
@@ -236,17 +239,24 @@ def test_llama_install_requires_a_visible_gpu(
             ],
             bin_dir=str(tmp_path / "bin"),
             ld_library_path=str(tmp_path / "bin"),
-            drive_cache=str(drive / "cache"),
+            drive_cache=str(drive / "app" / "engines"),
+            old_drive_cache=str(drive / "app" / "bin" / "llama-cpp"),
             drive_root=str(drive),
+            app_folder=str(drive / "app"),
         )
     )
+    # Moved from where the first versions of the app kept it.
+    assert not (drive / "app" / "bin").exists()
     if sees_gpu:
         assert event["type"] == "done", err
-        assert (drive / "cache" / name).exists()
+        assert [p.name for p in (drive / "app" / "engines").iterdir()] == [name]
+        assert "engines" in (drive / "app" / "README.txt").read_text()
+        build = json.loads((tmp_path / "bin" / "build.json").read_text())
+        assert build == {"name": name.removesuffix(".tar.gz"), "cuda": [12, 8]}
         assert "Tesla T4" in event["devices"]
     else:
         assert event["type"] == "error" and "cannot see the GPU" in event["error"]
-        assert not (drive / "cache").exists()
+        assert [p.name for p in (drive / "app" / "engines").iterdir()] == ["llama-old.tar.gz"]
 
 
 def test_pick_cuda_builds_ignores_runtime_only_and_cpu_archives() -> None:
@@ -315,7 +325,7 @@ def test_image_engine_install_restores_links_and_checks_the_file(tmp_path: Path)
 
     def install(build: dict[str, Any]) -> dict[str, Any]:
         cfg = {"build": build, "bin_dir": str(bin_dir), "ld_library_path": ""}
-        return _run(remote_jobs._script(remote_jobs._SD_BODY, cfg))[0]
+        return _run(remote_jobs.job_script(remote_jobs._SD_BODY, cfg))[0]
 
     assert "damaged" in install({**build, "sha256": "0" * 64})["error"]
     assert install(build)["type"] == "done"

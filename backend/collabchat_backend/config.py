@@ -23,7 +23,6 @@ class Settings(BaseSettings):
     data_dir: Path = Path.home() / ".collabchat"
     drive_mount_path: str = "/content/drive"
     drive_models_subpath: str = "MyDrive/CollabChat/models"
-    drive_bin_subpath: str = "MyDrive/CollabChat/bin"
     default_session_prefix: str = "collabchat"
     default_idle_timeout_min: int = 45
     colab_binary: str = "colab"
@@ -44,10 +43,6 @@ class Settings(BaseSettings):
     @property
     def drive_models_full_path(self) -> str:
         return f"{self.drive_mount_path.rstrip('/')}/{self.drive_models_subpath.lstrip('/')}"
-
-    @property
-    def drive_bin_full_path(self) -> str:
-        return f"{self.drive_mount_path.rstrip('/')}/{self.drive_bin_subpath.lstrip('/')}"
 
 
 settings = Settings()

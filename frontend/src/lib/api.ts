@@ -751,6 +751,7 @@ export function updateSettings(payload: {
   openai_auto_start?: boolean;
   hf_token?: string;
   theme?: "dark" | "light";
+  keep_gpu_code?: boolean;
   agent_permissions?: AgentPermissions;
 }): Promise<AppSettingsModel> {
   return requestJson<AppSettingsModel>("/api/settings", {

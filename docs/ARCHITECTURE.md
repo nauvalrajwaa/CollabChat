@@ -33,8 +33,10 @@ Audited directly from `colab_cli/auth.py`, `colab_cli/common.py`, `colab_cli/com
 
 - **`llama.cpp` (`llama-server`)**:
   - Default engine for GGUF & **Unsloth Dynamic 2.0 GGUF** models.
-  - Picks the newest official CUDA build that is not newer than the VM's driver (minor version included) and keeps it in `MyDrive/CollabChat/bin/llama-cpp/` for 14 days.
-  - Sends one warm-up request before reporting "Ready": on a T4 the driver compiles the kernels on first use, which takes over a minute.
+  - Picks the newest official CUDA build that is not newer than the VM's driver (minor version included) and keeps it in `MyDrive/CollabChat/engines/llama.cpp/` for 14 days.
+  - Sends one warm-up request before reporting "Ready": on a T4 the driver compiles the kernels on first use, which takes minutes.
+  - `gpu_code.py` keeps the compiled kernels (`CUDA_CACHE_PATH`, about 27 MB packed) in `MyDrive/CollabChat/gpu-code/<GPU>/<engine build>_driver-<version>.tar.gz`. It restores them before the engine starts, and saves after the warm-up and on unload if the VM has more than Drive. The newest two files per GPU stay.
+  - For a model from Hugging Face on a T4, Drive is mounted from a kernel of its own while the model downloads, because a mount blocks its kernel until the user approves. The load waits at most 30 s for the approval, before the engine is installed, since the saved code fits the engine build on Drive. Agents' loads never ask for Drive this way.
   - Supports `--ctx-size`, `--n-gpu-layers`, `--flash-attn`, `--cache-type-k/v`, `--mmproj` vision adapters, `--jinja`, and `--reasoning-format deepseek`.
 - **`vLLM`**:
   - Optional high-throughput engine for safetensors, FP8, and AWQ models on L4, A100, and H100.
@@ -50,7 +52,7 @@ Audited directly from `colab_cli/auth.py`, `colab_cli/common.py`, `colab_cli/com
 
 - `chat.py` answers with the engine on the VM or with a provider. It turns stored messages into the format of llama.cpp, vLLM, OpenAI-compatible APIs or Anthropic's Messages API.
 - What a model accepts comes from llama.cpp's `/props`, a model's `config.json` (vLLM) or the provider's model list. Where a provider does not say, the model's name decides.
-- `attachments.py` converts files on arrival with the tools macOS ships: images to PNG or JPEG of at most 2048 px, audio to 16 kHz WAV (MP3 is kept), documents to text. They are stored in `~/.collabchat/attachments` and deleted with their message.
+- `attachments.py` converts files on arrival with the tools macOS ships: images to PNG or JPEG of at most 2048 px, audio to 16 kHz WAV (MP3 is kept), documents to text. They are stored in `~/.collabchat/attachments` and deleted with their message. They travel inside each request; llama-server keeps them in memory only (checked on a VM: no file contained the image).
 - `providers.py` keeps API keys in the Keychain (service `CollabChat`). They are never in the database or logs, and the UI cannot read them back. A key is only sent over https, except to addresses on the local network.
 - When a provider rejects an optional setting such as `temperature`, the request is repeated without it.
 

@@ -145,6 +145,8 @@ class DriveConsentPrompt(BaseModel):
     expected_email: str | None = None
     mount_path: str
     created_at: str
+    # The model loads without it, only slower.
+    optional: bool = False
     status: Literal["waiting", "completing", "mounted", "failed", "cancelled"] = "waiting"
     message: str = ""
 
@@ -701,6 +703,7 @@ class AppSettingsModel(BaseModel):
     openai_auto_start: bool = True
     hf_token_set: bool = False
     theme: Literal["dark", "light"] = "dark"
+    keep_gpu_code: bool = True
     # Requests of agents that need no question. Everything not listed is asked.
     agent_permissions: dict[AgentPermission, Literal["ask", "allow"]] = Field(default_factory=dict)
 
@@ -717,4 +720,5 @@ class UpdateAppSettingsRequest(BaseModel):
     openai_auto_start: bool | None = None
     hf_token: str | None = None
     theme: Literal["dark", "light"] | None = None
+    keep_gpu_code: bool | None = None
     agent_permissions: dict[AgentPermission, Literal["ask", "allow"]] | None = None

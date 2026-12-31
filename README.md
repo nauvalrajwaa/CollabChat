@@ -17,7 +17,25 @@ Aplikasi macOS untuk menjalankan LLM di GPU Google Colab milik Anda (T4, L4, G4,
 - **Developer**: API yang kompatibel dengan OpenAI di `http://127.0.0.1:1234/v1` (Cursor, Cline, Continue, SDK `openai`), dan format Anthropic di `/v1/messages` (Claude Code).
 - **Tiga mesin**: `llama.cpp` untuk GGUF, `vLLM` untuk safetensors, `stable-diffusion.cpp` untuk gambar.
 
-VM T4 baru butuh sekitar 4 sampai 6 menit sampai model siap, karena driver-nya mengompilasi kode GPU dulu. Di VM yang sama, model yang sudah ada siap lagi dalam kurang dari satu menit.
+VM T4 yang baru harus menyiapkan kode GPU dulu, sekitar 4 menit. App menyimpan hasilnya (sekitar 27 MB) di Drive Anda, sehingga di VM T4 berikutnya tahap itu selesai dalam kurang dari satu menit. Google meminta persetujuan Drive untuk setiap VM baru; bila dilewati, model tetap dimuat, hanya lebih lama. Fitur ini bisa dimatikan di Settings.
+
+## Isi Google Drive
+
+```
+My Drive/CollabChat/
+├── README.txt           penjelasan tiap folder
+├── models/              model Anda, satu folder per model
+├── engines/llama.cpp/   mesin yang menjalankan model, diperbarui tiap dua minggu
+└── gpu-code/T4/         kode GPU yang sudah siap pakai
+```
+
+`engines` dan `gpu-code` boleh dihapus kapan saja; app membuatnya lagi.
+
+## Lampiran dan privasi
+
+- Lampiran disimpan hanya di Mac ini, di `~/.collabchat/attachments`, dan terhapus bersama pesan atau chat-nya. Tidak ada yang masuk ke Google Drive.
+- Agar model bisa membacanya, lampiran dikirim bersama pesan, dan dikirim lagi pada pesan berikutnya di chat yang sama. Dengan model di Colab, tujuannya VM Anda lewat SSH, dan app tidak menyimpannya di sana.
+- Dengan model online, lampiran dikirim ke provider itu dan mengikuti aturan penyimpanan mereka.
 
 ## AI agent
 

@@ -10,7 +10,7 @@ import { completeOAuth, generateSshKey, logoutAuth, startOAuth, updateSettings }
 import { formatRelativeTime, openExternal, type Tone } from "../lib/format";
 import type { AppState } from "../lib/useAppState";
 import { ProvidersSection } from "../components/ProvidersSection";
-import { Button, Dot, Input, Modal, PageHeader, Row, Section, Segmented, Select, useFeedback } from "../components/ui";
+import { Button, Dot, Input, Modal, PageHeader, Row, Section, Segmented, Select, Toggle, useFeedback } from "../components/ui";
 
 const STATUS_TONE: Record<PermissionCheckItem["status"], Tone> = {
   ok: "ok",
@@ -232,6 +232,16 @@ export const SettingsView: React.FC<{ app: AppState }> = ({ app }) => {
               <option value="stage_nvme">Copy to the VM</option>
               <option value="direct_drive">Read from Drive</option>
             </Select>
+          </Row>
+          <Row
+            label="Keep prepared GPU code in Google Drive"
+            help="New T4 VMs start minutes sooner. Google asks you to approve Drive for each new VM."
+          >
+            <Toggle
+              label="Keep prepared GPU code in Google Drive"
+              checked={settings?.keep_gpu_code ?? true}
+              onChange={(next) => void save({ keep_gpu_code: next })}
+            />
           </Row>
           <Row label="Drive folder" help="Changing it does not move existing models.">
             <Input

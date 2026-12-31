@@ -1,5 +1,12 @@
 # PROGRESS.md — CollabChat
 
+## 2026-12-31 - Kode GPU T4 disimpan di Drive, folder Drive dirapikan
+- Baru: `gpu_code.py` menyimpan hasil kompilasi T4 (27 MB) ke `CollabChat/gpu-code/T4/`; mesin pindah dari `bin/llama-cpp` ke `engines/llama.cpp`; ada `README.txt` di Drive dan saklar di Settings.
+- Uji nyata Qwen3.5-9B Q6_K di T4 baru, dari mulai memuat sampai siap: 47 detik dengan kode tersimpan, 3 menit 46 detik tanpa. Folder biasa di VM dipakai sebagai pengganti Drive.
+- Dialog Drive asli muncul saat model diunduh; tidak disetujui dalam 5 menit, dan model tetap siap. Simpan dan pulihkan lewat Drive asli BELUM diuji.
+- Lampiran: gambar yang dikirim ke llama-server tidak ada di berkas mana pun di VM. Tersimpan hanya di Mac.
+- 127 pytest dan 5 tes Electron lulus; app terpasang di /Applications.
+
 ## 2026-12-31 - Agent lewat MCP, rekomendasi context, uji tool call
 - Baru: server MCP milik app (12 tool) dengan dialog persetujuan, layar Agents (Claude Desktop, Antigravity, Claude Code), dan rekomendasi per tujuan yang dihitung dari header GGUF/config.
 - Uji nyata di T4 (0,39 unit, 0 VM tersisa): muat model, terminal, Python, salin berkas, dan stop VM lewat MCP. Claude Code dengan Qwen3.5-9B lokal memakai skill, Bash, dan Write dalam 46 detik.

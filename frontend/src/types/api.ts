@@ -113,6 +113,8 @@ export interface DriveConsentPrompt {
   expected_email: string | null;
   mount_path: string;
   created_at: string;
+  /** The model loads without it, only slower. */
+  optional: boolean;
   status: "waiting" | "completing" | "mounted" | "failed" | "cancelled";
   message: string;
 }
@@ -527,6 +529,8 @@ export interface AppSettingsModel {
   openai_auto_start: boolean;
   hf_token_set: boolean;
   theme: "dark" | "light";
+  /** Reuse a T4's prepared GPU code through Drive. */
+  keep_gpu_code: boolean;
   agent_permissions: AgentPermissions;
 }
 

@@ -8,7 +8,7 @@ import logging
 import posixpath
 import re
 import time
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 
@@ -16,6 +16,7 @@ from collabchat_backend.colab_bridge import ColabBridgeError, colab_bridge
 from collabchat_backend.config import settings
 from collabchat_backend.db import db
 from collabchat_backend.event_bus import event_bus, utc_now_iso
+from collabchat_backend.gpu_code import SLOW_GPUS, VM_FOLDER, Places, gpu_code_script
 from collabchat_backend.image_models import (
     FOLDER_PREFIX,
     build_sd_server_command,
@@ -53,6 +54,10 @@ _LLAMA_BIN_DIR = "/content/bin/llama-cpp"
 _LLAMA_LIBRARY_PATH = f"{_LLAMA_BIN_DIR}:/usr/lib64-nvidia:/usr/local/cuda/lib64"
 _SD_BIN_DIR = "/content/bin/stable-diffusion"
 _SD_LIBRARY_PATH = f"{_SD_BIN_DIR}:/usr/lib64-nvidia:/usr/local/cuda/lib64"
+# How long a load waits for an approval that would make it minutes shorter.
+_DRIVE_GRACE_SEC = 30.0
+# A save takes seconds; a VM that does not answer must not hold up an unload for longer.
+_GPU_CODE_SAVE_SEC = 60.0
 _VM_MODELS_DIR = "/content/models"
 _ENGINE_LOG = "/tmp/collabchat_engine.log"
 _ENGINE_PID = "/tmp/collabchat_engine.pid"
@@ -216,6 +221,9 @@ class EngineManager:
         )
         self._load_task: asyncio.Task[None] | None = None
         self._log_tail_task: asyncio.Task[None] | None = None
+        self._drive_task: asyncio.Task[Any] | None = None
+        self._gpu_code_task: asyncio.Task[None] | None = None
+        self._saving_gpu_code = False
         self._idle_watchdog_task: asyncio.Task[None] | None = None
         self._last_activity_mono: float = time.monotonic()
         self._previous_session: str | None = None
@@ -407,6 +415,9 @@ class EngineManager:
                 elif mount_res.status == "error":
                     raise ColabBridgeError(mount_res.message)
 
+            elif req.engine == "llama.cpp" and req.auto_mount_drive:
+                await self._offer_drive_for_gpu_code(session_name)
+
             # Resolve model path on VM (stage to NVMe or download from HF if needed)
             self._set_state("staging", "Preparing model files")
             resolved_model_path, resolved_mmproj_path = await self._prepare_model_on_vm(
@@ -417,7 +428,9 @@ class EngineManager:
             image_model = None
             # Bootstrap engine runtime
             if req.engine == "llama.cpp":
+                await self._await_optional_drive(session_name)
                 await self._bootstrap_llama_cpp(session_name)
+                await self._restore_gpu_code(session_name)
                 cmd = build_llama_server_command(
                     resolved_model_path,
                     host="127.0.0.1",
@@ -434,7 +447,7 @@ class EngineManager:
                     "LD_LIBRARY_PATH": _LLAMA_LIBRARY_PATH,
                     # Keeps compiled GPU code for the next model on this VM; the default
                     # size limit is too small for all of it.
-                    "CUDA_CACHE_PATH": "/content/.cuda-cache",
+                    "CUDA_CACHE_PATH": VM_FOLDER,
                     "CUDA_CACHE_MAXSIZE": str(4 * 1024**3),
                 }
             elif req.engine == "sd.cpp":
@@ -522,6 +535,10 @@ class EngineManager:
                 "engine",
                 f"Model '{self.status.model_name}' running on {session_name} ({req.engine}).",
             )
+            if req.engine == "llama.cpp":
+                self._gpu_code_task = asyncio.create_task(
+                    self._save_gpu_code_when_mounted(session_name)
+                )
         except asyncio.CancelledError:
             if self.status.session_name:
                 await colab_bridge.cancel_session_consents(self.status.session_name)
@@ -647,14 +664,84 @@ class EngineManager:
                 await get_cuda_builds(),
                 bin_dir=_LLAMA_BIN_DIR,
                 ld_library_path=_LLAMA_LIBRARY_PATH,
-                drive_cache=posixpath.join(settings.drive_bin_full_path, "llama-cpp"),
-                drive_root=f"{settings.drive_mount_path}/MyDrive",
             ),
             self._on_job_progress,
         )
         event_bus.add_log(
             "info", "llama.cpp", f"Engine {result.get('source')}: {result.get('devices')}"
         )
+
+    async def _run_gpu_code_job(
+        self, step: Literal["check", "restore", "save"], session_name: str
+    ) -> dict[str, Any]:
+        """Run one step; it only saves time, so a failure is logged and the load goes on."""
+        try:
+            return await run_remote_job(
+                session_name, gpu_code_script(step, Places(bin_dir=_LLAMA_BIN_DIR))
+            )
+        except ColabBridgeError as exc:
+            event_bus.add_log("warn", "gpu code", f"Could not {step} the GPU code: {exc}")
+            return {}
+
+    async def _offer_drive_for_gpu_code(self, session_name: str) -> None:
+        """Ask for Drive while the model downloads, where that makes the start faster."""
+        if self.status.gpu not in SLOW_GPUS or not (await db.get_settings()).keep_gpu_code:
+            return
+        if colab_bridge.is_mounting(session_name):
+            return
+        found = await self._run_gpu_code_job("check", session_name)
+        if found and not found["prepared"] and not found["drive"]:
+            self._drive_task = asyncio.create_task(
+                colab_bridge.mount_drive(
+                    session_name, path=settings.drive_mount_path, in_background=True
+                )
+            )
+
+    async def _await_optional_drive(self, session_name: str) -> None:
+        """Give the user a moment to approve Drive.
+
+        This comes before the engine is installed, because the saved code fits the engine build
+        that is on Drive, and not necessarily the latest one.
+        """
+        if colab_bridge.is_mounting(session_name):
+            self._set_state("staging", "Waiting for your Google Drive approval")
+            await colab_bridge.wait_for_mount_completion(session_name, _DRIVE_GRACE_SEC)
+
+    async def _restore_gpu_code(self, session_name: str) -> None:
+        if not (await db.get_settings()).keep_gpu_code:
+            return
+        result = await self._run_gpu_code_job("restore", session_name)
+        event_bus.add_log("info", "gpu code", f"GPU code from: {result.get('source')}")
+
+    async def _save_gpu_code_when_mounted(self, session_name: str) -> None:
+        """Save after a load, also when the user approves Drive only now."""
+        if colab_bridge.is_mounting(session_name):
+            await colab_bridge.wait_for_mount_completion(session_name)
+        await self._save_gpu_code(session_name)
+
+    async def _save_gpu_code(self, session_name: str) -> None:
+        """Keep what this VM prepared, if Drive is connected and has less of it."""
+        if not (await db.get_settings()).keep_gpu_code:
+            return
+        self._saving_gpu_code = True
+        try:
+            result = await self._run_gpu_code_job("save", session_name)
+        finally:
+            self._saving_gpu_code = False
+        if result.get("saved"):
+            size_mb = result["bytes"] / 1e6
+            event_bus.add_log("info", "gpu code", f"Saved {size_mb:.0f} MB of GPU code to Drive.")
+
+    async def _finish_gpu_code(self) -> None:
+        """Let a running save finish, and end one that still waits for the user."""
+        task, self._gpu_code_task = self._gpu_code_task, None
+        if task is None or task.done():
+            return
+        if self._saving_gpu_code:
+            await asyncio.wait({task}, timeout=_GPU_CODE_SAVE_SEC)
+        task.cancel()
+        # Unlike `await task`, this never passes a failed save on to whoever unloads the model.
+        await asyncio.wait({task})
 
     async def _bootstrap_sd_cpp(self, session_name: str) -> None:
         self._set_state("staging", "Preparing the image engine")
@@ -764,6 +851,7 @@ print(json.dumps({{"alive": bool(cc_pid and cc_alive(cc_pid)), "healthy": cc_ok,
             event_bus.add_log("warn", "engine", f"Warm-up did not finish: {exc!r}")
 
     async def _stop_running_engine_only(self) -> None:
+        await self._finish_gpu_code()
         if self._log_tail_task is not None:
             self._log_tail_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -776,6 +864,12 @@ print(json.dumps({{"alive": bool(cc_pid and cc_alive(cc_pid)), "healthy": cc_ok,
             kill_code = f"{PROCESS_HELPERS}\ncc_kill({_ENGINE_PID!r})\n"
             with contextlib.suppress(Exception):
                 await colab_bridge.execute_code(self.status.session_name, kill_code, timeout=30.0)
+            if self.status.state == "running" and self.status.engine == "llama.cpp":
+                # The first image or long prompt makes the GPU prepare more than the warm-up did.
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(
+                        self._save_gpu_code(self.status.session_name), _GPU_CODE_SAVE_SEC
+                    )
 
     async def unload_model(self, stop_vm: bool = False) -> EngineStatus:
         """Stop local tunnel + remote inference server, and optionally terminate Colab VM."""
