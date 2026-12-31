@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import posixpath
 from dataclasses import dataclass
@@ -10,10 +11,13 @@ from urllib.parse import quote
 
 import httpx
 
+from collabchat_backend.db import db
 from collabchat_backend.gpu_catalog import GPU_BANDWIDTH_GBS, GPU_CATALOG
 from collabchat_backend.hf_hub import hf_hub
 from collabchat_backend.model_shape import (
+    LOOKUP_TABLE,
     ModelShape,
+    lookup_table_bytes,
     read_gguf_header,
     shape_from_config,
     shape_from_gguf,
@@ -23,6 +27,7 @@ from collabchat_backend.schemas import (
     EngineType,
     GpuReach,
     GpuTier,
+    HubFileOption,
     HubRepoDetail,
     ModelPlan,
     PlanOption,
@@ -34,6 +39,8 @@ logger = logging.getLogger(__name__)
 
 _GIB = 1024**3
 _HEADER_BYTES = 256 * 1024
+# The list of tensors comes after the vocabulary, which takes about 11 MB in large models.
+_TENSOR_LIST_BYTES = 24 * 1024**2
 _GPUS: tuple[GpuTier, ...] = ("T4", "L4", "G4", "A100", "H100")
 
 # Bytes per cached value. The quantized types store 32 values with a scale.
@@ -68,6 +75,12 @@ class _File:
     filename: str | None
     label: str
     size_bytes: int
+    # The part that llama.cpp keeps off the GPU.
+    table_bytes: int = 0
+
+    @property
+    def gpu_bytes(self) -> int:
+        return self.size_bytes - self.table_bytes
 
 
 def round_context(tokens: int) -> int:
@@ -104,7 +117,7 @@ def _option(
     file: _File, projector_bytes: int, shape: ModelShape | None, engine: EngineType
 ) -> PlanOption:
     kinds = KV_BYTES if engine == "llama.cpp" else {"f16": 2.0}
-    memory = {kv: _memory(file.size_bytes, projector_bytes, shape, engine, kv) for kv in kinds}
+    memory = {kv: _memory(file.gpu_bytes, projector_bytes, shape, engine, kv) for kv in kinds}
     limit = shape.max_context if shape else 131072
 
     def reach(gpu: GpuTier, kv: str) -> int:
@@ -122,7 +135,7 @@ def _option(
         gpus={
             gpu: GpuReach(
                 max_context={kv: reach(gpu, kv) for kv in memory},
-                tok_per_sec=_speed(file.size_bytes, shape, gpu),
+                tok_per_sec=_speed(file.gpu_bytes, shape, gpu),
             )
             for gpu in _GPUS
         },
@@ -208,22 +221,35 @@ class ModelPlanner:
     def __init__(self) -> None:
         self._shapes: dict[str, ModelShape | None] = {}
 
-    async def _fetch(self, repo_id: str, filename: str, max_bytes: int) -> bytes:
+    async def _fetch(
+        self,
+        repo_id: str,
+        filename: str,
+        max_bytes: int,
+        *,
+        start: int = 0,
+        until: bytes | None = None,
+    ) -> bytes:
+        """Part of a file, ending early (with some bytes to spare) once `until` was seen."""
         url = f"https://huggingface.co/{quote(repo_id)}/resolve/main/{quote(filename)}"
         headers = await hf_hub.auth_headers()
-        headers["Range"] = f"bytes=0-{max_bytes - 1}"
+        headers["Range"] = f"bytes={start}-{start + max_bytes - 1}"
         async with (
             httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client,
             client.stream("GET", url, headers=headers) as resp,
         ):
             resp.raise_for_status()
-            data = b""
+            data = bytearray()
             async for chunk in resp.aiter_bytes():
+                # The text may begin in one chunk and end in the next.
+                searched = max(0, len(data) - 1024)
                 data += chunk
                 # A server may ignore the range and send the whole model.
                 if len(data) >= max_bytes:
                     break
-            return data[:max_bytes]
+                if until and 0 <= data.find(until, searched) < len(data) - 256:
+                    break
+            return bytes(data[:max_bytes])
 
     async def shape_of(self, repo_id: str, gguf_file: str | None) -> ModelShape | None:
         """How the model is built, or None when that cannot be found out."""
@@ -248,6 +274,32 @@ class ModelPlanner:
         self._shapes[repo_id] = shape
         return shape
 
+    async def _table_sizes(self, repo_id: str, files: list[HubFileOption]) -> dict[str, int]:
+        """How much of each version stays off the GPU; unreadable ones are left out."""
+        key = f"lookup-tables:{repo_id}"
+        # A version that was replaced has another size.
+        ids = {f.filename: f"{f.filename}:{f.size_bytes}" for f in files}
+        known: dict[str, int] = await db.recall(key) or {}
+        missing = [name for name, file_id in ids.items() if file_id not in known]
+        if missing:
+            first, *others = missing
+            try:
+                head = await self._fetch(repo_id, first, _TENSOR_LIST_BYTES, until=LOOKUP_TABLE)
+                known[ids[first]] = lookup_table_bytes(head)
+                # The versions differ in little before this place, so a part of the rest will do.
+                start = max(0, head.find(LOOKUP_TABLE) - _HEADER_BYTES)
+                parts = await asyncio.gather(
+                    *(self._fetch(repo_id, f, 2 * _HEADER_BYTES, start=start) for f in others)
+                )
+                known.update(
+                    {ids[f]: lookup_table_bytes(p) for f, p in zip(others, parts, strict=True)}
+                )
+            except httpx.HTTPError as exc:
+                # The whole file then counts as GPU memory, which is only too careful.
+                logger.warning("Could not read the tensors of %s: %s", repo_id, exc)
+            await db.remember(key, known)
+        return {name: known[file_id] for name, file_id in ids.items() if file_id in known}
+
     async def for_repo(
         self, repo_id: str, *, filename: str | None = None, media: bool = True
     ) -> ModelPlan:
@@ -260,11 +312,17 @@ class ModelPlanner:
     async def _from_detail(self, detail: HubRepoDetail, *, media: bool) -> ModelPlan:
         repo_id = detail.summary.repo_id
         if detail.files:
-            files = [_File(f.filename, f.quantization, f.size_bytes) for f in detail.files]
+            shape = await self.shape_of(repo_id, detail.files[0].filename)
+            has_table = shape is not None and shape.has_table
+            tables = await self._table_sizes(repo_id, detail.files) if has_table else {}
+            files = [
+                _File(f.filename, f.quantization, f.size_bytes, tables.get(f.filename, 0))
+                for f in detail.files
+            ]
             projector = detail.projector if media else None
             return build_plan(
                 files,
-                await self.shape_of(repo_id, detail.files[0].filename),
+                shape,
                 "llama.cpp",
                 projector_bytes=projector.size_bytes if projector else 0,
                 repo_id=repo_id,
@@ -282,18 +340,24 @@ class ModelPlanner:
 
     async def for_drive(self, record: DriveModelRecord) -> ModelPlan:
         """Plan for one model saved in Google Drive."""
-        shape, tools, projector_bytes = None, None, 0
+        shape, tools, projector_bytes, table_bytes = None, None, 0, 0
+        name = posixpath.basename(record.filename)
         engine = record.engine_hint
         if record.repo_id:
             try:
                 detail = await hf_hub.get_repo_detail(record.repo_id)
+                same = [f for f in detail.files if posixpath.basename(f.filename) == name]
+                detail.files = same or detail.files
                 whole = await self._from_detail(detail, media=False)
                 shape, tools = self._shapes.get(record.repo_id), whole.supports_tools
                 if detail.projector and record.mmproj_path:
                     projector_bytes = detail.projector.size_bytes
+                if same and shape and shape.has_table:
+                    tables = await self._table_sizes(record.repo_id, same)
+                    table_bytes = tables.get(same[0].filename, 0)
             except (httpx.HTTPError, ValueError) as exc:
                 logger.warning("No details for %s: %s", record.repo_id, exc)
-        file = _File(posixpath.basename(record.filename), record.quantization, record.size_bytes)
+        file = _File(name, record.quantization, record.size_bytes, table_bytes)
         return build_plan(
             [file],
             shape,

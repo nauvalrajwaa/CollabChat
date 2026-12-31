@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import struct
 from dataclasses import dataclass
 from typing import Any
@@ -19,6 +20,17 @@ _SCALARS = {
 }
 _STRING, _ARRAY = 8, 9
 
+# Some models look up extra values for every token in this table. llama.cpp never puts it on the
+# GPU: it stays in system memory, or on the disk when it is larger than 4 GiB.
+LOOKUP_TABLE = b"per_layer_token_embd.weight"
+# Values and bytes per block of each GGUF tensor type.
+_BLOCKS = {
+    **{0: (1, 4), 1: (1, 2), 30: (1, 2)},  # F32, F16, BF16
+    **{2: (32, 18), 3: (32, 20), 6: (32, 22), 7: (32, 24), 8: (32, 34), 20: (32, 18)},
+    **{10: (256, 84), 11: (256, 110), 12: (256, 144), 13: (256, 176), 14: (256, 210)},
+    **{16: (256, 66), 18: (256, 104), 21: (256, 110), 22: (256, 82), 23: (256, 136)},
+}
+
 
 @dataclass(frozen=True)
 class ModelShape:
@@ -34,6 +46,8 @@ class ModelShape:
     window: int = 0
     # Share of the weights read for each token; below 1 for mixture-of-experts models.
     active_share: float = 1.0
+    # Whether the file holds a LOOKUP_TABLE.
+    has_table: bool = False
 
     @property
     def window_cells(self) -> int:
@@ -99,6 +113,25 @@ def read_gguf_header(data: bytes) -> dict[str, Any]:
     return found
 
 
+def lookup_table_bytes(data: bytes) -> int:
+    """Size of the LOOKUP_TABLE, from any part of a GGUF file that lists it; 0 when it does not."""
+    at = data.find(struct.pack("<Q", len(LOOKUP_TABLE)) + LOOKUP_TABLE)
+    if at < 0:
+        return 0
+    reader = _Reader(data, at)
+    try:
+        reader.text()
+        (n_dims,) = reader.unpack("<I")
+        if n_dims > 4:
+            return 0
+        dims = reader.unpack(f"<{n_dims}Q")
+        (kind,) = reader.unpack("<I")
+    except _Truncated:
+        return 0
+    values, size = _BLOCKS.get(kind, (1, 0))
+    return math.prod(dims) // values * size
+
+
 def _per_layer(value: Any, layers: int) -> list[int]:
     if isinstance(value, list):
         return [int(v) for v in value[:layers]] + [0] * (layers - len(value))
@@ -134,6 +167,10 @@ def shape_from_gguf(meta: dict[str, Any]) -> ModelShape | None:
     # The last layers of some models reuse the cache of earlier ones.
     cached_layers = layers - int(get("attention.shared_kv_layers") or 0)
 
+    # Sparse attention also keeps a search key for each token, some models in two forms.
+    index_key = int(get("attention.indexer.key_length") or 0)
+    index_key *= 2 if get("attention.compress_ratios") else 1
+
     full = windowed = 0
     for i in range(cached_layers):
         if every and (i + 1) % every:
@@ -145,7 +182,7 @@ def shape_from_gguf(meta: dict[str, Any]) -> ModelShape | None:
         if window and is_windowed:
             windowed += kv_heads[i] * (key_w + value_w)
         else:
-            full += kv_heads[i] * (key + value)
+            full += kv_heads[i] * (key + value) + index_key
     return ModelShape(
         max_context=int(context),
         vocab=int(meta.get("vocab_size") or 150_000),
@@ -154,6 +191,7 @@ def shape_from_gguf(meta: dict[str, Any]) -> ModelShape | None:
         windowed=windowed,
         window=window,
         active_share=_active_share(get("expert_used_count"), get("expert_count")),
+        has_table=bool(get("embedding_length_per_layer_input")),
     )
 
 

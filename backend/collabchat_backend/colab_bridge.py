@@ -95,6 +95,18 @@ class ColabBridgeError(RuntimeError):
     """Actionable error raised by ColabBridge operations."""
 
 
+class GpuUnavailableError(ColabBridgeError):
+    """Google could not provide this kind of VM right now, although the request was fine."""
+
+    def __init__(self, gpu: GpuTier, status: int) -> None:
+        self.gpu = gpu
+        super().__init__(
+            f"Google Colab could not provide a {gpu} VM right now (HTTP {status}). This usually "
+            "means that all of them are in use, and it has nothing to do with the model. "
+            "Try again later or choose another GPU."
+        )
+
+
 @dataclass
 class _PendingConsentState:
     prompt: DriveConsentPrompt
@@ -813,6 +825,9 @@ class ColabBridge:
                     raise ColabBridgeError(
                         f"Colab rejected accelerator '{accelerator.value}'. Check account tier/quota or pick T4/CPU."
                     ) from exc
+                if status in (502, 503, 504):
+                    # The Colab client has already tried four times within 70 seconds.
+                    raise GpuUnavailableError(gpu, status) from exc
                 raise ColabBridgeError(f"Colab allocation failed (HTTP {status}): {exc}") from exc
 
             if isinstance(res, PostAssignmentResponse):
@@ -876,6 +891,8 @@ class ColabBridge:
         try:
             created = await task
             await self.stop_session(created.name)
+        except GpuUnavailableError:
+            pass  # No VM was made, so there is none to stop.
         except Exception as exc:
             event_bus.add_log("error", "colab", f"Cleanup after a cancelled start failed: {exc}")
 

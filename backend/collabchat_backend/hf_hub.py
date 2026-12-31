@@ -36,11 +36,18 @@ _CHAT_PIPELINES = {
 _EXPAND = ("downloads", "likes", "tags", "pipeline_tag", "gguf", "safetensors")
 _HF_API_BASE = "https://huggingface.co/api"
 _PARAMS_B_RE = re.compile(r"(\d+(?:\.\d+)?)\s*[bB]\b")
-# Speculative-decoding heads and calibration data: GGUF files that are not models by themselves.
-_HELPER_RE = re.compile(r"(^|/)(mtp/|(mtp|dflash|draft|eagle\d*|imatrix)[-_.])")
+# Speculative-decoding heads, lookup tables and calibration data: GGUF files that are not models
+# by themselves. They are marked at the start of the name, by their folder, or before the quant.
+_HELPER = r"(mtp|dflash\d*|draft|eagle\d*|imatrix|engram)"
+_HELPER_RE = re.compile(rf"(^|/){_HELPER}[-_./]|[-_.](dflash\d*|engram)[-_.][^/]*$")
 _SPLIT_SHARD_RE = re.compile(
     r"^(?P<prefix>.+)-(?P<idx>\d{5})-of-(?P<total>\d{5})\.gguf$", re.IGNORECASE
 )
+
+
+def is_helper_file(path: str) -> bool:
+    """Whether a GGUF file only assists a model and cannot be loaded as one."""
+    return _HELPER_RE.search(path.lower()) is not None
 
 
 def aggregate_gguf_files(
@@ -64,7 +71,7 @@ def aggregate_gguf_files(
             if not (has_own_weights and is_copy):
                 safetensors_total_bytes += size_bytes
             continue
-        if not lower_name.endswith(".gguf") or _HELPER_RE.search(lower_name):
+        if not lower_name.endswith(".gguf") or is_helper_file(fname):
             continue
 
         is_mmproj = "mmproj" in lower_name

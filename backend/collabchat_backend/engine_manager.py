@@ -12,7 +12,7 @@ from typing import Any, Literal
 
 import httpx
 
-from collabchat_backend.colab_bridge import ColabBridgeError, colab_bridge
+from collabchat_backend.colab_bridge import ColabBridgeError, GpuUnavailableError, colab_bridge
 from collabchat_backend.config import settings
 from collabchat_backend.db import db
 from collabchat_backend.event_bus import event_bus, utc_now_iso
@@ -544,6 +544,10 @@ class EngineManager:
                 await colab_bridge.cancel_session_consents(self.status.session_name)
             self._set_state("idle", "Cancelled")
             raise
+        except GpuUnavailableError as exc:
+            event_bus.add_log("error", "engine", f"Failed to load model: {exc}")
+            self.status.unavailable_gpu = exc.gpu
+            self._set_state("error", f"No {exc.gpu} available right now", error=str(exc))
         except Exception as exc:
             logger.exception("Engine load failed")
             event_bus.add_log("error", "engine", f"Failed to load model: {exc}")

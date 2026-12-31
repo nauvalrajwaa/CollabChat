@@ -444,3 +444,31 @@ async def test_old_database_gains_the_vision_file_column(tmp_path: Path) -> None
     await database.create_download_job(job)
     stored = await database.get_download_job("1")
     assert stored is not None and stored.mmproj_filename == "mmproj-F16.gguf"
+
+
+@pytest.mark.parametrize("status", [502, 503, 504])
+async def test_no_free_gpu_is_explained_and_names_the_gpu(
+    temp_db: Database, monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    def assign(*_: Any, **__: Any) -> None:
+        response = SimpleNamespace(status_code=status)
+        raise cb_mod.ColabRequestError("POST https://colab.example/assign", None, response)
+
+    bridge = ColabBridge()
+    monkeypatch.setattr(bridge, "_load_credentials_non_interactive", lambda: (object(), None))
+    monkeypatch.setattr(cb_mod, "AuthorizedSession", lambda _creds: None)
+    monkeypatch.setattr(cb_mod, "Client", lambda *_, **__: SimpleNamespace(assign=assign))
+    monkeypatch.setattr(cb_mod, "colab_state", SimpleNamespace(settings_store=None))
+
+    async def no_sessions() -> SessionsListResponse:
+        return SessionsListResponse(sessions=[])
+
+    monkeypatch.setattr(bridge, "list_sessions", no_sessions)
+    monkeypatch.setattr(em_mod, "colab_bridge", bridge)
+    manager = EngineManager()
+    await manager.load_model(LoadModelRequest(gpu="G4", drive_model_id=None, hf_repo_id="org/m"))
+    assert manager._load_task is not None
+    await manager._load_task
+    assert (manager.status.state, manager.status.unavailable_gpu) == ("error", "G4")
+    assert "G4" in (manager.status.error_message or "")
+    assert "https://" not in (manager.status.error_message or "")

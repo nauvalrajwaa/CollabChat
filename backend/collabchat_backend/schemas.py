@@ -189,6 +189,8 @@ class EngineStatus(BaseModel):
     progress_message: str = ""
     progress_pct: float | None = None
     error_message: str | None = None
+    # The GPU that Google had none of, when that is why the load failed.
+    unavailable_gpu: GpuTier | None = None
 
 
 class LoadModelRequest(BaseModel):

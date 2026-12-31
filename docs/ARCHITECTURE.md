@@ -75,7 +75,7 @@ agent_api.py → agent_actions.py (checks and describes the request) → agents.
 ## 6. Recommendations
 
 - `model_shape.py` reads the GGUF header or `config.json` with a range request: layers, attention heads, sliding windows, shared and recurrent layers.
-- `model_plan.py` turns that into memory per token of context, and from there the longest context for each version, GPU and cache precision.
+- `model_plan.py` turns that into memory per token of context, and from there the longest context for each version, GPU and cache precision. A per-layer lookup table (Qwen4, Gemma 4) never goes to the GPU, so its size is read from the file's list of tensors, left out, and kept in SQLite because the list lies about 11 MB into the file.
 - A recommendation is the cheapest GPU that reaches the context of the purpose (chat 16K, agents 64K, documents 128K) at a usable speed, with the best version that fits there.
 
 ## 7. macOS App

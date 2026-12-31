@@ -16,6 +16,7 @@ import type {
   ChatMessage,
   ConversationDetail,
   ConversationSummary,
+  EngineStatus,
   InferenceParams,
   MessageMetrics,
 } from "../types/api";
@@ -45,6 +46,9 @@ interface ChatViewProps {
   onPickModel: (from?: "colab" | "online") => void;
   onBrowse: () => void;
   onCancelLoad: () => void;
+  /** Repeats the load that failed for lack of a GPU; null when that is not possible. */
+  onRetryLoad: (() => void) | null;
+  onPickOtherGpu: () => void;
   onOpenSettings: () => void;
 }
 
@@ -140,6 +144,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
   onPickModel,
   onBrowse,
   onCancelLoad,
+  onRetryLoad,
+  onPickOtherGpu,
   onOpenSettings,
 }) => {
   const { engine } = app;
@@ -221,7 +227,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
     const el = scroller.current;
     if (el && followBottom.current) el.scrollTop = el.scrollHeight;
   };
-  useEffect(stayAtBottom, [messages.length, liveHere, failureHere]);
+  useEffect(stayAtBottom, [messages.length, liveHere, failureHere, engine?.state]);
 
   useEffect(() => {
     const el = input.current;
@@ -412,22 +418,34 @@ export const ChatView: React.FC<ChatViewProps> = ({
     </div>
   );
 
+  const renderFailure = (failed: EngineStatus) =>
+    failed.unavailable_gpu ? (
+      <div className="mx-auto max-w-md space-y-3 text-center">
+        <h1 className="text-lg font-semibold">{failed.progress_message}</h1>
+        <p className="text-dim">{failed.error_message}</p>
+        <div className="flex justify-center gap-2">
+          <Button kind="primary" onClick={onPickOtherGpu}>
+            Choose another GPU
+          </Button>
+          {onRetryLoad && <Button onClick={onRetryLoad}>Try again</Button>}
+        </div>
+      </div>
+    ) : (
+      <div className="mx-auto max-w-lg space-y-3">
+        <h1 className="text-lg font-semibold">{failed.progress_message}</h1>
+        <pre className="max-h-64 overflow-auto whitespace-pre-wrap rounded-lg border border-line bg-card p-3 text-xs text-bad">
+          {failed.error_message}
+        </pre>
+        <Button kind="primary" onClick={() => onPickModel()}>
+          Choose a model
+        </Button>
+      </div>
+    );
+
   const renderEmpty = () => {
     if (model.provider) return renderReady();
     if (engine && isLoading(engine)) return <LoadProgress engine={engine} onCancel={onCancelLoad} />;
-    if (engine?.state === "error") {
-      return (
-        <div className="mx-auto max-w-lg space-y-3">
-          <h1 className="text-lg font-semibold">{engine.progress_message}</h1>
-          <pre className="max-h-64 overflow-auto whitespace-pre-wrap rounded-lg border border-line bg-card p-3 text-xs text-bad">
-            {engine.error_message}
-          </pre>
-          <Button kind="primary" onClick={() => onPickModel()}>
-            Choose a model
-          </Button>
-        </div>
-      );
-    }
+    if (engine?.state === "error") return renderFailure(engine);
     if (app.auth?.overall_status === "action_required") {
       return (
         <div className="mx-auto max-w-md space-y-3 text-center">
@@ -665,6 +683,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 <div className="rounded-lg border border-line p-5">
                   <LoadProgress engine={engine} onCancel={onCancelLoad} />
                 </div>
+              )}
+              {!model.provider && engine?.state === "error" && (
+                <div className="rounded-lg border border-line p-5">{renderFailure(engine)}</div>
               )}
             </div>
           )}

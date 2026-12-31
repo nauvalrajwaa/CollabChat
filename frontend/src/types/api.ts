@@ -161,6 +161,8 @@ export interface EngineStatus {
   progress_message: string;
   progress_pct: number | null;
   error_message: string | null;
+  /** The GPU that Google had none of, when that is why the load failed. */
+  unavailable_gpu: GpuTier | null;
 }
 
 export interface LoadModelRequest {

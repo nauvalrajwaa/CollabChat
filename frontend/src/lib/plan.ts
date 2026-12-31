@@ -8,6 +8,13 @@ export const PURPOSES: { value: PlanPurpose; label: string; hint: string }[] = [
   { value: "documents", label: "Long documents", hint: "128K of context, about 300 pages" },
 ];
 
+/** Tokens each purpose needs; mirrors the backend's plan. */
+export const PURPOSE_CONTEXT: Record<PlanPurpose, number> = {
+  chat: 16384,
+  agents: 65536,
+  documents: 131072,
+};
+
 const STEPS = [2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 512, 1024].map((k) => k * 1024);
 
 export const formatContext = (tokens: number): string =>

@@ -822,5 +822,27 @@ class Database:
 
         return await self.get_settings()
 
+    async def recall(self, key: str) -> Any:
+        """A value kept with `remember`, or None."""
+        async with self._connect() as conn:
+            cursor = await conn.execute(
+                "SELECT value_json FROM app_settings WHERE key = ?", (f"kept:{key}",)
+            )
+            row = await cursor.fetchone()
+            return json.loads(row["value_json"]) if row else None
+
+    async def remember(self, key: str, value: Any) -> None:
+        """Keep something that is slow to find out again."""
+        async with self._connect() as conn:
+            await conn.execute(
+                """
+                INSERT INTO app_settings (key, value_json)
+                VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json
+                """,
+                (f"kept:{key}", json.dumps(value)),
+            )
+            await conn.commit()
+
 
 db = Database()

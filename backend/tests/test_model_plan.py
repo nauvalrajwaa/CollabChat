@@ -3,13 +3,33 @@
 from __future__ import annotations
 
 import struct
+from pathlib import Path
 from typing import Any
 
 import pytest
 
-from collabchat_backend.hf_hub import aggregate_gguf_files, template_supports_tools
-from collabchat_backend.model_plan import _File, build_plan, round_context, vllm_tool_parser
-from collabchat_backend.model_shape import read_gguf_header, shape_from_config, shape_from_gguf
+from collabchat_backend import model_plan as mp_mod
+from collabchat_backend.db import Database
+from collabchat_backend.hf_hub import (
+    aggregate_gguf_files,
+    is_helper_file,
+    template_supports_tools,
+)
+from collabchat_backend.model_plan import (
+    ModelPlanner,
+    _File,
+    build_plan,
+    round_context,
+    vllm_tool_parser,
+)
+from collabchat_backend.model_shape import (
+    LOOKUP_TABLE,
+    lookup_table_bytes,
+    read_gguf_header,
+    shape_from_config,
+    shape_from_gguf,
+)
+from collabchat_backend.schemas import HubFileOption
 
 # As published in the headers of these models' GGUF files.
 QWEN3_8B = {
@@ -48,6 +68,32 @@ QWEN35_9B = {
     "qwen35.attention.value_length": 256,
     "qwen35.full_attention_interval": 4,
 }
+
+# A mixture of experts with a 20 GiB lookup table and sparse attention.
+QWEN4_35B = {
+    "general.architecture": "qwen4exp",
+    "qwen4exp.block_count": 40,
+    "qwen4exp.context_length": 1048576,
+    "qwen4exp.embedding_length": 2048,
+    "qwen4exp.attention.head_count": 16,
+    "qwen4exp.attention.head_count_kv": 2,
+    "qwen4exp.attention.key_length": 256,
+    "qwen4exp.attention.value_length": 256,
+    "qwen4exp.expert_count": 256,
+    "qwen4exp.expert_used_count": 8,
+    "qwen4exp.full_attention_interval": 4,
+    "qwen4exp.attention.indexer.key_length": 128,
+    "qwen4exp.attention.compress_ratios": [0, 0, 0, 4] * 10,
+    "qwen4exp.embedding_length_per_layer_input": 128,
+    "vocab_size": 248320,
+}
+# How the list of tensors describes that table: two dimensions, 8-bit, and its place in the file.
+TABLE_ENTRY = (
+    struct.pack("<Q", len(LOOKUP_TABLE))
+    + LOOKUP_TABLE
+    + struct.pack("<IQQIQ", 2, 128, 160003584, 8, 548765696)
+)
+TABLE_BYTES = 21_760_487_424
 
 
 def _string(text: str) -> bytes:
@@ -167,3 +213,67 @@ def test_tool_support_is_read_from_template_and_family() -> None:
 
 def test_context_is_rounded_down_to_a_usual_length() -> None:
     assert [round_context(n) for n in (1000, 2048, 40000, 131072)] == [0, 2048, 32768, 131072]
+
+
+def test_lookup_table_does_not_count_as_gpu_memory() -> None:
+    assert lookup_table_bytes(b"other tensors" + TABLE_ENTRY + b"more") == TABLE_BYTES
+    assert lookup_table_bytes(TABLE_ENTRY[:50]) == lookup_table_bytes(b"none here") == 0
+
+    shape = shape_from_gguf(QWEN4_35B)
+    # 10 of 40 layers keep a cache: 2 heads of 512 values, and a search key in two forms.
+    assert shape and shape.has_table and shape.full == 10 * (2 * 512 + 2 * 128)
+    size = 59_422_371_200
+    whole = build_plan([_File("q8.gguf", "Q8_0", size)], shape, "llama.cpp").options[0]
+    split = build_plan([_File("q8.gguf", "Q8_0", size, TABLE_BYTES)], shape, "llama.cpp").options[0]
+    assert whole.gpus["A100"].max_context["q8_0"] == 0
+    assert split.gpus["A100"].max_context["q8_0"] >= 32768
+    assert split.gpus["L4"].max_context["q8_0"] == 0
+    assert split.size_bytes == size
+
+
+async def test_tables_of_all_versions_are_found_without_reading_each_vocabulary(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    contents = {name: b"v" * (900_000 + i) + TABLE_ENTRY for i, name in enumerate(("a", "b"))}
+    files = [
+        HubFileOption(filename=n, quantization="Q8_0", size_bytes=len(c), fit_by_gpu={})
+        for n, c in contents.items()
+    ]
+    read: list[tuple[str, int]] = []
+
+    async def fetch(
+        _repo: str, name: str, max_bytes: int, *, start: int = 0, until: bytes | None = None
+    ) -> bytes:
+        part = contents[name][start : start + max_bytes]
+        read.append((name, len(part)))
+        return part
+
+    database = Database(tmp_path / "test.db")
+    await database.init()
+    monkeypatch.setattr(mp_mod, "db", database)
+    monkeypatch.setattr(ModelPlanner, "_fetch", staticmethod(fetch))
+    expected = {"a": TABLE_BYTES, "b": TABLE_BYTES}
+    assert await ModelPlanner()._table_sizes("org/repo", files) == expected
+    assert dict(read)["b"] < 300_000 < dict(read)["a"]
+
+    # Another start of the app does not read them again.
+    read.clear()
+    assert await ModelPlanner()._table_sizes("org/repo", files) == expected
+    assert read == []
+
+
+@pytest.mark.parametrize(
+    ("name", "helper"),
+    [
+        ("dflash2/Qwen4-35B-A3B-Dflash2-Q8_0.gguf", True),
+        ("Qwen4-35B-A3B-Dflash2-Q8_0.gguf", True),
+        ("engram/Qwen4-35B-A3B-engram-Q5_1.gguf", True),
+        ("mtp-Qwen4-35B-A3B-Q8_0.gguf", True),
+        ("MTP/head.gguf", True),
+        ("Qwen4-35B-A3B-Q8_0.gguf", False),
+        ("Q4_K_M/model-Q4_K_M.gguf", False),
+    ],
+)
+def test_helper_files_are_not_offered_as_models(name: str, helper: bool) -> None:
+    assert is_helper_file(name) is helper
+    assert bool(aggregate_gguf_files({name: 10**9})[0]) is not helper

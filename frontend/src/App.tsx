@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from "react";
-import type { LoadModelRequest, ProviderModel } from "./types/api";
+import type { GpuTier, LoadModelRequest, ProviderModel } from "./types/api";
 import {
   cancelDriveConsent,
   confirmDriveConsent,
@@ -27,7 +27,7 @@ import { SettingsView } from "./views/SettingsView";
 const THEME_KEY = "collabchat.theme";
 
 /** What the load dialog opens with; null while it is closed. */
-type LoadTarget = { driveId: string | null; hub: HubPick | null };
+type LoadTarget = { driveId: string | null; hub: HubPick | null; unavailableGpu?: GpuTier };
 type ModelPlace = "colab" | "online";
 
 const Workspace: React.FC = () => {
@@ -37,6 +37,8 @@ const Workspace: React.FC = () => {
   const { active, chooseOnline } = useActiveModel(app);
   const [target, setTarget] = useState<LoadTarget | null>(null);
   const [place, setPlace] = useState<ModelPlace>("colab");
+  // The last load, to repeat it as it was or on another GPU.
+  const [lastLoad, setLastLoad] = useState<{ req: LoadModelRequest; hub: HubPick | null } | null>(null);
   const [ejecting, setEjecting] = useState(false);
   const [stopping, setStopping] = useState(false);
   // Requests the user closed without an answer; they stay in the Agents view.
@@ -77,13 +79,26 @@ const Workspace: React.FC = () => {
 
   useEffect(() => window.collabChatDesktop?.onOpenSettings(() => setView("settings")), []);
 
-  const load = async (req: LoadModelRequest): Promise<boolean> => {
+  const load = async (req: LoadModelRequest, hub: HubPick | null): Promise<boolean> => {
     const next = await attempt(() => loadEngineModel(req));
     if (!next) return false;
+    setLastLoad({ req, hub });
     app.setEngine(next);
     chooseOnline(null);
     setView("chat");
     return true;
+  };
+
+  const failedGpu = app.engine?.state === "error" ? app.engine.unavailable_gpu : null;
+  // An agent may have asked for the failed load, and then this app does not know its details.
+  const retry = failedGpu !== null && lastLoad?.req.gpu === failedGpu ? lastLoad : null;
+  const pickOtherGpu = () => {
+    setPlace("colab");
+    setTarget({
+      driveId: retry?.req.drive_model_id ?? null,
+      hub: retry?.hub ?? null,
+      unavailableGpu: failedGpu ?? undefined,
+    });
   };
 
   const eject = async () => {
@@ -174,6 +189,8 @@ const Workspace: React.FC = () => {
               app={app}
               model={active}
               onPickModel={pickModel}
+              onRetryLoad={retry && (() => void load(retry.req, retry.hub))}
+              onPickOtherGpu={pickOtherGpu}
               onBrowse={() => setView("discover")}
               onCancelLoad={() => void eject()}
               onOpenSettings={openSettings}
@@ -235,6 +252,7 @@ const Workspace: React.FC = () => {
           drive={app.drive?.models ?? []}
           initialDriveId={target.driveId}
           hub={target.hub}
+          unavailableGpu={target.unavailableGpu ?? null}
           gpus={app.gpus}
           usage={app.usage}
           settings={app.settings}
@@ -254,7 +272,7 @@ const Workspace: React.FC = () => {
               });
               if (!ok) return false;
             }
-            return load(req);
+            return load(req, target.hub);
           }}
         />
       )}

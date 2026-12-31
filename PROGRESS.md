@@ -1,5 +1,11 @@
 # PROGRESS.md — CollabChat
 
+## 2026-12-31 - GPU tidak tersedia (HTTP 503) dan taksiran memori Qwen4
+- Sebab laporan user: Google tidak memberi G4 (503, dua kali; client Colab sudah mencoba 4x per permintaan). App kini menjelaskannya dan menawarkan GPU lain yang muat, plus "Try again".
+- Taksiran memori salah untuk model dengan tabel per layer: 20,3 dari 55,3 GiB Qwen4-35B-A3B Q8_0 tidak masuk GPU. Kini A100 muat sampai 87K context. Gemma 4 E4B 128K: 10,4 menjadi 7,7 GiB, nyata 7,3.
+- Berkas pembantu (Dflash2, engram) tidak lagi tampil sebagai model; bentuk model sebelumnya terbaca dari berkas pembantu itu.
+- 139 pytest dan 5 tes Electron lulus; layar diuji dengan backend tiruan. Qwen4 di A100 asli BELUM diuji, app baru BELUM dipasang (user sedang memakai app).
+
 ## 2026-12-31 - Kode GPU T4 disimpan di Drive, folder Drive dirapikan
 - Baru: `gpu_code.py` menyimpan hasil kompilasi T4 (27 MB) ke `CollabChat/gpu-code/T4/`; mesin pindah dari `bin/llama-cpp` ke `engines/llama.cpp`; ada `README.txt` di Drive dan saklar di Settings.
 - Uji nyata Qwen3.5-9B Q6_K di T4 baru, dari mulai memuat sampai siap: 47 detik dengan kode tersimpan, 3 menit 46 detik tanpa. Folder biasa di VM dipakai sebagai pengganti Drive.

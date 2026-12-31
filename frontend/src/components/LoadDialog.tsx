@@ -7,6 +7,7 @@ import type {
   GpuSpec,
   GpuTier,
   LoadModelRequest,
+  PlanOption,
   PlanPurpose,
   StorageMode,
   UsageInfo,
@@ -18,6 +19,7 @@ import {
   longestContext,
   memoryNeedGb,
   pickFor,
+  PURPOSE_CONTEXT,
   PURPOSES,
   useModelPlan,
 } from "../lib/plan";
@@ -39,6 +41,8 @@ interface LoadDialogProps {
   drive: DriveModelRecord[];
   initialDriveId: string | null;
   hub: HubPick | null;
+  /** The GPU that Google had none of a moment ago. */
+  unavailableGpu: GpuTier | null;
   gpus: GpuSpec[];
   usage: UsageInfo | null;
   settings: AppSettingsModel | null;
@@ -63,10 +67,27 @@ function pickGpu(gpus: GpuSpec[], sizeGb: number, preferred: GpuTier): GpuTier {
   return fits.find((g) => g.id === preferred)?.id ?? fits[0].id;
 }
 
+/** The cheapest other GPU with enough context, or else the one with the most. */
+function otherGpu(
+  gpus: GpuSpec[],
+  option: PlanOption | null,
+  unavailable: GpuTier,
+  wanted: number
+): GpuTier | null {
+  if (!option) return null;
+  const fits = gpus
+    .filter((g) => g.id !== unavailable && longestContext(option, g.id) > 0)
+    .sort((a, b) => a.est_cu_per_hour - b.est_cu_per_hour);
+  const reaches = fits.find((g) => longestContext(option, g.id) >= wanted);
+  const most = [...fits].sort((a, b) => longestContext(option, b.id) - longestContext(option, a.id))[0];
+  return (reaches ?? most)?.id ?? null;
+}
+
 export const LoadDialog: React.FC<LoadDialogProps> = ({
   drive,
   initialDriveId,
   hub,
+  unavailableGpu,
   gpus: allGpus,
   usage,
   settings,
@@ -97,7 +118,10 @@ export const LoadDialog: React.FC<LoadDialogProps> = ({
   const pick = pickFor(plan, purpose);
 
   const [chosenGpu, setChosenGpu] = useState<GpuTier | null>(null);
-  const gpu = chosenGpu ?? pick?.gpu ?? pickGpu(gpus, sizeGb, preferred);
+  const suggested = pick?.gpu ?? pickGpu(gpus, sizeGb, preferred);
+  const instead =
+    unavailableGpu === suggested ? otherGpu(gpus, option, unavailableGpu, PURPOSE_CONTEXT[purpose]) : null;
+  const gpu = chosenGpu ?? instead ?? suggested;
   const spec = gpus.find((g) => g.id === gpu);
   const [chosenContext, setChosenContext] = useState<number | null>(null);
   const [advanced, setAdvanced] = useState(false);
@@ -276,7 +300,9 @@ export const LoadDialog: React.FC<LoadDialogProps> = ({
                 >
                   <div className="font-medium">{g.id}</div>
                   <div className="text-xs text-dim">{Math.round(g.vram_gb)} GB</div>
-                  {reach > 0 ? (
+                  {g.id === unavailableGpu ? (
+                    <Badge tone="warn">None free</Badge>
+                  ) : reach > 0 ? (
                     <Badge tone="ok">{formatContext(reach)} context</Badge>
                   ) : (
                     <Badge tone={planning ? "neutral" : f.tone}>{planning ? "Checking" : f.text}</Badge>

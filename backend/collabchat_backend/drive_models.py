@@ -19,7 +19,7 @@ from collabchat_backend.db import db
 from collabchat_backend.engine_manager import engine_manager
 from collabchat_backend.event_bus import event_bus, utc_now_iso
 from collabchat_backend.gpu_catalog import extract_quantization
-from collabchat_backend.hf_hub import hf_hub
+from collabchat_backend.hf_hub import hf_hub, is_helper_file
 from collabchat_backend.image_models import (
     FOLDER_PREFIX,
     IMAGE_MODELS,
@@ -65,7 +65,8 @@ class DriveModelManager:
 
     async def list_models(self) -> DriveModelsResponse:
         """Return cached Drive models (works even while no Colab VM is running)."""
-        models = await db.list_drive_models()
+        # Helper files stay in the Drive, but loading one as a model would fail.
+        models = [m for m in await db.list_drive_models() if not is_helper_file(m.filename)]
         _, drive_root = await self._drive_paths()
         staged_path = (
             engine_manager.status.model_path if engine_manager.status.state == "running" else None

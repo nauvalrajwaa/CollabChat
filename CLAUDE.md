@@ -29,6 +29,7 @@ More context: `PROJECT.md` (goal, architecture, decisions), `docs/ARCHITECTURE.m
 - Agent calls must answer within ~45 s, because Claude Desktop drops slower ones. Longer work goes on under a `call_id`.
 - `mcp_server` speaks MCP on stdout, so never print there.
 - Test the Agents screen with a fake `HOME`; Connect edits the real Claude Desktop and Antigravity settings.
+- HTTP 502-504 from Colab's `assign` means that Google has no such GPU free. It is raised as `GpuUnavailableError`, and the UI offers another GPU.
 - VMs cost compute units. After a live test, confirm that no VM is running.
 - Tests must patch colab_cli's `_store` and `_history`, or they touch the user's real session file.
 - The packaged app must not write into itself (this breaks the signature), so Python runs with `PYTHONDONTWRITEBYTECODE`.
