@@ -19,6 +19,7 @@ from collabchat_backend.colab_bridge import ColabBridgeError, colab_bridge
 
 JOB_DIR = "/tmp/collabchat_jobs"
 _MAX_FAILED_POLLS = 8
+_START_ATTEMPTS = 3
 
 ProgressHandler = Callable[[dict[str, Any]], Awaitable[None]]
 
@@ -61,7 +62,7 @@ def cc_kill(path, grace=6.0):
 """
 
 _SCRIPT_PRELUDE = '''
-import json, os, signal, sys, time, threading, traceback
+import json, os, signal, sys, time, threading, traceback, urllib.request
 
 # Turn a cancel into an exception so partial files are cleaned up.
 signal.signal(signal.SIGTERM, lambda *_: sys.exit("cancelled"))
@@ -109,6 +110,22 @@ def copy_file(src, dst, on_bytes):
         if os.path.exists(part):
             os.unlink(part)
 
+def fetch(asset, label):
+    path = os.path.join("/tmp", asset["name"])
+    meter = Meter(label, asset["size"])
+    n = 0
+    with urllib.request.urlopen(asset["url"], timeout=60) as r, open(path, "wb") as f:
+        while True:
+            buf = r.read(4 * 1048576)
+            if not buf:
+                break
+            f.write(buf)
+            n += len(buf)
+            meter.report(n)
+    if n != asset["size"]:
+        raise RuntimeError(f"Incomplete download of {asset['name']}")
+    return path
+
 def run(main):
     try:
         main()
@@ -129,7 +146,7 @@ from huggingface_hub import HfApi, hf_hub_download
 
 SHARD = re.compile(r"^(.+)-\d{5}-of-(\d{5})\.gguf$", re.I)
 
-def select(sizes, wanted):
+def select(repo, sizes, wanted):
     """Resolve requested filenames (expanding split shards) or a clean safetensors snapshot."""
     if not wanted:
         has_st = any(f.endswith(".safetensors") for f in sizes)
@@ -148,7 +165,7 @@ def select(sizes, wanted):
         elif name in sizes:
             out.append(name)
         else:
-            raise RuntimeError(f"{name} does not exist in {CFG['repo_id']}")
+            raise RuntimeError(f"{name} does not exist in {repo}")
     return list(dict.fromkeys(out))
 
 def tree_size(root):
@@ -165,11 +182,17 @@ def tree_size(root):
 
 def main():
     token = os.environ.get("HF_TOKEN") or None
-    info = HfApi(token=token).model_info(CFG["repo_id"], files_metadata=True)
-    sizes = {s.rfilename: int(s.size or 0) for s in info.siblings}
-    files = select(sizes, CFG["files"])
-    if not files:
-        raise RuntimeError(f"No downloadable model files in {CFG['repo_id']}")
+    sizes, repo_of = {}, {}
+    for source in CFG["sources"]:
+        repo = source["repo_id"]
+        info = HfApi(token=token).model_info(repo, files_metadata=True)
+        found = {s.rfilename: int(s.size or 0) for s in info.siblings}
+        chosen = select(repo, found, source["files"])
+        if not chosen:
+            raise RuntimeError(f"No downloadable model files in {repo}")
+        for name in chosen:
+            sizes[name], repo_of[name] = found[name], repo
+    files = list(repo_of)
     dest, scratch = CFG["dest_dir"], CFG["scratch_dir"]
     total = sum(sizes[f] for f in files)
     to_drive = scratch != dest
@@ -198,7 +221,7 @@ def main():
         t = threading.Thread(target=watch, daemon=True)
         t.start()
         try:
-            local = hf_hub_download(CFG["repo_id"], name, local_dir=work, token=token)
+            local = hf_hub_download(repo_of[name], name, local_dir=work, token=token)
         finally:
             stop.set()
             t.join()
@@ -218,7 +241,8 @@ def main():
         shutil.rmtree(work, ignore_errors=True)
         done += sizes[name]
         dl.report(done, force=True)
-    model = dest if not CFG["files"] else os.path.join(dest, files[0])
+    one_model = len(CFG["sources"]) == 1 and CFG["sources"][0]["files"]
+    model = os.path.join(dest, files[0]) if one_model else dest
     emit("done", path=model, bytes=total)
 
 run(main)
@@ -275,7 +299,7 @@ run(main)
 """
 
 _LLAMA_BODY = r'''
-import glob, re, shutil, subprocess, tarfile, urllib.request
+import glob, re, shutil, subprocess, tarfile
 
 BIN = CFG["bin_dir"]
 SERVER = os.path.join(BIN, "llama-server")
@@ -315,22 +339,6 @@ def installed_cuda():
             return json.load(f)
     except (OSError, ValueError):
         return None
-
-def fetch(asset, label):
-    path = os.path.join("/tmp", asset["name"])
-    meter = Meter(label, asset["size"])
-    n = 0
-    with urllib.request.urlopen(asset["url"], timeout=60) as r, open(path, "wb") as f:
-        while True:
-            buf = r.read(4 * 1048576)
-            if not buf:
-                break
-            f.write(buf)
-            n += len(buf)
-            meter.report(n)
-    if n != asset["size"]:
-        raise RuntimeError(f"Incomplete download of {asset['name']}")
-    return path
 
 def cached_build(driver):
     """Newest engine archive on Drive that suits the driver, unless a refresh is due."""
@@ -397,6 +405,64 @@ def main():
 run(main)
 '''
 
+_SD_BODY = r"""
+import hashlib, shutil, stat, subprocess, zipfile
+
+BIN = CFG["bin_dir"]
+SERVER = os.path.join(BIN, "sd-server")
+VERSION_FILE = os.path.join(BIN, "version.txt")
+
+def installed():
+    try:
+        with open(VERSION_FILE) as f:
+            return f.read() == CFG["build"]["sha256"]
+    except OSError:
+        return False
+
+def unpack(archive):
+    with zipfile.ZipFile(archive) as z:
+        for item in z.infolist():
+            path = os.path.join(BIN, os.path.basename(item.filename))
+            if item.is_dir():
+                continue
+            # zipfile would write a link as a small text file, which breaks the libraries.
+            if stat.S_ISLNK(item.external_attr >> 16):
+                os.symlink(os.path.basename(z.read(item).decode()), path)
+                continue
+            with z.open(item) as src, open(path, "wb") as dst:
+                shutil.copyfileobj(src, dst, 4 * 1048576)
+    os.chmod(SERVER, 0o755)
+
+def main():
+    if not installed():
+        archive = fetch(CFG["build"], "image engine")
+        with open(archive, "rb") as f:
+            if hashlib.file_digest(f, "sha256").hexdigest() != CFG["build"]["sha256"]:
+                raise RuntimeError("The image engine download is damaged. Try again.")
+        shutil.rmtree(BIN, ignore_errors=True)
+        os.makedirs(BIN)
+        unpack(archive)
+        os.unlink(archive)
+        env = {**os.environ, "LD_LIBRARY_PATH": CFG["ld_library_path"]}
+        check = subprocess.run([SERVER, "--help"], env=env, text=True, capture_output=True, timeout=60)
+        if check.returncode != 0:
+            raise RuntimeError("The image engine does not run on this VM: " + check.stderr[-400:])
+        with open(VERSION_FILE, "w") as f:
+            f.write(CFG["build"]["sha256"])
+    emit("done")
+
+run(main)
+"""
+
+# One tested build: its command line options change between releases.
+SD_BUILD = {
+    "name": "sd-master-400a530-bin-Linux-Ubuntu-24.04-x86_64-cuda12.zip",
+    "url": "https://github.com/leejet/stable-diffusion.cpp/releases/download/"
+    "master-1352-400a530/sd-master-400a530-bin-Linux-Ubuntu-24.04-x86_64-cuda12.zip",
+    "size": 1_110_108_999,
+    "sha256": "371de58a09cde25469771796e8d7fdd49d81d902bd8c722ec7bf110aa2abb4ef",
+}
+
 _VLLM_BODY = r"""
 import importlib.util, subprocess
 
@@ -416,18 +482,18 @@ def _script(body: str, cfg: dict[str, Any]) -> str:
 
 
 def download_script(
-    repo_id: str, files: list[str], dest_dir: str, scratch_dir: str | None = None
+    sources: list[tuple[str, list[str]]], dest_dir: str, scratch_dir: str | None = None
 ) -> str:
-    """Download HF `files` (or a full snapshot when empty) into `dest_dir`.
+    """Download files of one or more HF repositories into `dest_dir`.
 
+    `sources` pairs a repository with the wanted files, or with [] for a full snapshot.
     When `scratch_dir` differs from `dest_dir`, each file is completed on local disk and then
     copied, which keeps partial downloads and random writes off the Drive mount.
     """
     return _script(
         _DOWNLOAD_BODY,
         {
-            "repo_id": repo_id,
-            "files": files,
+            "sources": [{"repo_id": repo_id, "files": files} for repo_id, files in sources],
             "dest_dir": dest_dir,
             "scratch_dir": scratch_dir or dest_dir,
         },
@@ -461,6 +527,13 @@ def llama_install_script(
             "drive_root": drive_root,
             "cache_days": 14,
         },
+    )
+
+
+def sd_install_script(*, bin_dir: str, ld_library_path: str) -> str:
+    """Install the stable-diffusion.cpp server, which makes the images."""
+    return _script(
+        _SD_BODY, {"build": SD_BUILD, "bin_dir": bin_dir, "ld_library_path": ld_library_path}
     )
 
 
@@ -519,6 +592,20 @@ def parse_last_json(stdout: str) -> dict[str, Any] | None:
     return value if isinstance(value, dict) else None
 
 
+async def start_process(session_name: str, code: str) -> str:
+    """Run `launch_code` output on the VM, again if the connection drops, and return its output.
+
+    Repeating is safe because the code first ends whatever an earlier attempt started.
+    """
+    for attempt in range(1, _START_ATTEMPTS + 1):
+        stdout, stderr, ok = await colab_bridge.execute_code(session_name, code, timeout=60.0)
+        if ok:
+            return stdout
+        if attempt < _START_ATTEMPTS:
+            await asyncio.sleep(2.0 * attempt)
+    raise ColabBridgeError(f"Could not start a job on the VM: {stderr[-600:]}")
+
+
 async def run_remote_job(
     session_name: str,
     script: str,
@@ -548,9 +635,7 @@ async def run_remote_job(
         env=env,
     )
     try:
-        _, stderr, ok = await colab_bridge.execute_code(session_name, setup + launch, timeout=60.0)
-        if not ok:
-            raise ColabBridgeError(f"Could not start a job on the VM: {stderr[-600:]}")
+        await start_process(session_name, setup + launch)
 
         offset, failed_polls = 0, 0
         last_output = time.monotonic()

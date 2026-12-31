@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from "react";
-import type { LoadModelRequest } from "./types/api";
+import type { LoadModelRequest, ProviderModel } from "./types/api";
 import {
   cancelDriveConsent,
   confirmDriveConsent,
@@ -8,11 +8,13 @@ import {
   stopAllColabSessions,
   unloadEngineModel,
 } from "./lib/api";
+import { useActiveModel } from "./lib/activeModel";
 import { isActiveDownload, isLoading, useAppState } from "./lib/useAppState";
 import { NavRail, StatusBar, TitleBar, type View } from "./components/Shell";
 import { DriveConsentModal } from "./components/DriveConsentModal";
 import { LoadDialog, type HubPick } from "./components/LoadDialog";
-import { FeedbackProvider, useFeedback } from "./components/ui";
+import { OnlineModels } from "./components/OnlineModels";
+import { Button, FeedbackProvider, Segmented, useFeedback } from "./components/ui";
 import { ChatView } from "./views/ChatView";
 import { DeveloperView } from "./views/DeveloperView";
 import { DiscoverView } from "./views/DiscoverView";
@@ -24,12 +26,15 @@ const THEME_KEY = "collabchat.theme";
 
 /** What the load dialog opens with; null while it is closed. */
 type LoadTarget = { driveId: string | null; hub: HubPick | null };
+type ModelPlace = "colab" | "online";
 
 const Workspace: React.FC = () => {
   const app = useAppState();
   const { attempt, confirm, notify } = useFeedback();
   const [view, setView] = useState<View>("chat");
+  const { active, chooseOnline } = useActiveModel(app);
   const [target, setTarget] = useState<LoadTarget | null>(null);
+  const [place, setPlace] = useState<ModelPlace>("colab");
   const [ejecting, setEjecting] = useState(false);
   const [stopping, setStopping] = useState(false);
 
@@ -40,7 +45,18 @@ const Workspace: React.FC = () => {
     localStorage.setItem(THEME_KEY, theme);
   }, [theme]);
 
-  const pickModel = useCallback(() => setTarget({ driveId: null, hub: null }), []);
+  const online = active.provider !== null;
+  const pickModel = useCallback(
+    (from?: ModelPlace) => {
+      setPlace(from ?? (online ? "online" : "colab"));
+      setTarget({ driveId: null, hub: null });
+    },
+    [online]
+  );
+  const openSettings = () => {
+    setTarget(null);
+    setView("settings");
+  };
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.metaKey && e.key.toLowerCase() === "l") {
@@ -58,6 +74,7 @@ const Workspace: React.FC = () => {
     const next = await attempt(() => loadEngineModel(req));
     if (!next) return false;
     app.setEngine(next);
+    chooseOnline(null);
     setView("chat");
     return true;
   };
@@ -96,9 +113,45 @@ const Workspace: React.FC = () => {
     setStopping(false);
   };
 
+  const pickOnline = (providerId: string, model: ProviderModel) => {
+    chooseOnline({ providerId, model });
+    setTarget(null);
+    setView("chat");
+  };
+
+  const placeTabs = (
+    <div className="flex items-center justify-between gap-4">
+      <Segmented
+        label="Where the model runs"
+        value={place}
+        options={[
+          { value: "colab", label: "Colab GPU" },
+          { value: "online", label: "Online" },
+        ]}
+        onChange={setPlace}
+      />
+      {place === "colab" && online && app.engine?.state === "running" && (
+        <Button
+          onClick={() => {
+            chooseOnline(null);
+            setTarget(null);
+          }}
+        >
+          Use {app.engine.model_name} on {app.engine.gpu}
+        </Button>
+      )}
+    </div>
+  );
+
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-bg text-fg">
-      <TitleBar app={app} onPickModel={pickModel} onEject={() => void eject()} ejecting={ejecting} />
+      <TitleBar
+        app={app}
+        active={active}
+        onPickModel={() => pickModel()}
+        onEject={() => void eject()}
+        ejecting={ejecting}
+      />
       <div className="flex min-h-0 flex-1">
         <NavRail
           view={view}
@@ -111,17 +164,21 @@ const Workspace: React.FC = () => {
           <div className={view === "chat" ? "h-full" : "hidden"}>
             <ChatView
               app={app}
+              model={active}
               onPickModel={pickModel}
               onBrowse={() => setView("discover")}
               onCancelLoad={() => void eject()}
-              onOpenSettings={() => setView("settings")}
+              onOpenSettings={openSettings}
             />
           </div>
           {view === "developer" && <DeveloperView app={app} />}
           {view === "models" && (
             <ModelsView
               app={app}
-              onLoad={(driveId) => setTarget({ driveId, hub: null })}
+              onLoad={(driveId) => {
+                setPlace("colab");
+                setTarget({ driveId, hub: null });
+              }}
               onBrowse={() => setView("discover")}
             />
           )}
@@ -144,8 +201,23 @@ const Workspace: React.FC = () => {
         onOpenRuntime={() => setView("runtime")}
       />
 
-      {target && (
+      {target && !target.hub && place === "online" && (
+        <OnlineModels
+          providers={app.providers ?? []}
+          current={
+            active.provider && active.providerModelId
+              ? { providerId: active.provider.id, modelId: active.providerModelId }
+              : null
+          }
+          tabs={placeTabs}
+          onChoose={pickOnline}
+          onOpenSettings={openSettings}
+          onClose={() => setTarget(null)}
+        />
+      )}
+      {target && (target.hub || place === "colab") && (
         <LoadDialog
+          tabs={placeTabs}
           drive={app.drive?.models ?? []}
           initialDriveId={target.driveId}
           hub={target.hub}

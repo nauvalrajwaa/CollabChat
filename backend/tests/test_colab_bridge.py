@@ -208,3 +208,23 @@ async def test_mount_drive_consent_required_then_confirm(
     assert completed is True
     assert len(replies) == 1
     assert bridge.get_pending_drive_consents() == []
+
+
+def test_drive_approval_is_noticed_without_a_click() -> None:
+    pending = cb_mod._PendingConsentState(prompt=None)  # type: ignore[arg-type]
+    answers = iter([ConnectionError("offline"), {"success": False}, {"success": True}])
+
+    def dry_run() -> SimpleNamespace:
+        answer = next(answers)
+        if isinstance(answer, Exception):
+            raise answer
+        return SimpleNamespace(status_code=200, text=json.dumps(answer), json=lambda: answer)
+
+    assert cb_mod._wait_for_approval(pending, dry_run, 5.0, poll_sec=0.01) is True
+    assert next(answers, None) is None
+
+
+def test_drive_approval_times_out() -> None:
+    pending = cb_mod._PendingConsentState(prompt=None)  # type: ignore[arg-type]
+    never = SimpleNamespace(status_code=200, text="{}", json=lambda: {})
+    assert cb_mod._wait_for_approval(pending, lambda: never, 0.05, poll_sec=0.01) is False

@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { Download, ExternalLink, Play } from "lucide-react";
-import type { GpuTier, HubModelSummary, HubRepoDetail } from "../types/api";
-import { downloadToDrive, getHubRepoDetail, searchHubModels, type HubFilter } from "../lib/api";
+import type { GpuTier, HubModelSummary, HubRepoDetail, ImageModel } from "../types/api";
+import { downloadToDrive, getHubRepoDetail, getImageModels, searchHubModels, type HubFilter } from "../lib/api";
 import { errorText, estimateFit, FIT_LABEL, formatBytes, formatNumber, openExternal } from "../lib/format";
 import { isActiveDownload, type AppState } from "../lib/useAppState";
 import type { HubPick } from "../components/LoadDialog";
@@ -23,6 +23,7 @@ const FILTERS: { value: HubFilter; label: string }[] = [
   { value: "unsloth", label: "Unsloth" },
   { value: "vision", label: "Vision" },
   { value: "vllm", label: "vLLM" },
+  { value: "images", label: "Image creation" },
 ];
 
 interface DiscoverViewProps {
@@ -146,9 +147,9 @@ const Detail: React.FC<{
       {projector && (
         <div className="flex items-center justify-between rounded-lg border border-line bg-card px-4 py-2.5">
           <span>
-            Include image support <span className="text-dim">({formatBytes(projector.size_bytes)})</span>
+            Include support for images and other media <span className="text-dim">({formatBytes(projector.size_bytes)})</span>
           </span>
-          <Toggle label="Include image support" checked={withVision} onChange={setWithVision} />
+          <Toggle label="Include support for images and other media" checked={withVision} onChange={setWithVision} />
         </div>
       )}
 
@@ -229,6 +230,81 @@ const Detail: React.FC<{
   );
 };
 
+/** An image model: several files that are saved and loaded together. */
+const ImageModelDetail: React.FC<{
+  model: ImageModel;
+  app: AppState;
+  onRun: (pick: HubPick) => void;
+  onShowDownloads: () => void;
+}> = ({ model, app, onRun, onShowDownloads }) => {
+  const { attempt, notify } = useFeedback();
+  const [starting, setStarting] = useState(false);
+  const repoId = `image:${model.id}`;
+  const saved = app.drive?.models.some((m) => m.repo_id === repoId);
+  const job = app.downloads.find((d) => isActiveDownload(d) && d.repo_id === repoId);
+
+  const save = async () => {
+    setStarting(true);
+    const started = await attempt(() =>
+      downloadToDrive({
+        repo_id: repoId,
+        filename: null,
+        mmproj_filename: null,
+        engine_hint: "sd.cpp",
+        use_cheap_cpu_vm: true,
+        auto_stop_cpu_vm: true,
+      })
+    );
+    setStarting(false);
+    if (started) notify("Saving to Google Drive. Follow it in Models.", "ok");
+  };
+
+  return (
+    <div className="space-y-5 p-6">
+      <div>
+        <h1 className="selectable text-lg font-semibold">{model.name}</h1>
+        <p className="text-dim">
+          {model.author} · {model.license} · {formatBytes(model.size_bytes)}
+        </p>
+      </div>
+      <p>{model.description}</p>
+      <div className="flex items-center gap-2">
+        {saved && <Badge tone="ok">In your Drive</Badge>}
+        {!saved && job && (
+          <Button onClick={onShowDownloads}>Saving, {Math.round(job.progress_pct)}%</Button>
+        )}
+        {!saved && !job && (
+          <Button
+            kind="primary"
+            busy={starting}
+            icon={<Download className="size-3.5" />}
+            onClick={() => void save()}
+          >
+            Save to Drive
+          </Button>
+        )}
+        <Button
+          icon={<Play className="size-3.5" />}
+          onClick={() =>
+            onRun({
+              repoId,
+              filename: null,
+              mmprojFilename: null,
+              label: model.name,
+              sizeBytes: model.size_bytes,
+              engine: "sd.cpp",
+              maxContext: null,
+            })
+          }
+        >
+          Run without saving
+        </Button>
+      </div>
+      <p className="text-xs text-dim">Once it is loaded, describe an image in the chat to create it.</p>
+    </div>
+  );
+};
+
 export const DiscoverView: React.FC<DiscoverViewProps> = ({ app, onRun, onShowDownloads }) => {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<HubFilter>("all");
@@ -236,6 +312,11 @@ export const DiscoverView: React.FC<DiscoverViewProps> = ({ app, onRun, onShowDo
   const [results, setResults] = useState<HubModelSummary[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
+  const [imageModels, setImageModels] = useState<ImageModel[]>([]);
+  const imagesOnly = filter === "images";
+  const words = query.trim().toLowerCase();
+  const shownImages = imageModels.filter((m) => `${m.name} ${m.author}`.toLowerCase().includes(words));
+  const selectedImage = shownImages.find((m) => m.id === selected) ?? shownImages[0];
 
   const gpus = app.gpus.filter((g) => g.id !== "CPU");
   const gpu = gpuChoice ?? app.settings?.default_gpu ?? "L4";
@@ -244,6 +325,14 @@ export const DiscoverView: React.FC<DiscoverViewProps> = ({ app, onRun, onShowDo
   useEffect(() => {
     const controller = new AbortController();
     setError(null);
+    if (imagesOnly) {
+      getImageModels()
+        .then(setImageModels)
+        .catch((err: unknown) => {
+          if (!controller.signal.aborted) setError(errorText(err));
+        });
+      return () => controller.abort();
+    }
     const timer = setTimeout(
       () => {
         searchHubModels(query.trim(), filter, controller.signal)
@@ -263,22 +352,21 @@ export const DiscoverView: React.FC<DiscoverViewProps> = ({ app, onRun, onShowDo
       clearTimeout(timer);
       controller.abort();
     };
-  }, [query, filter]);
+  }, [query, filter, imagesOnly]);
 
   return (
     <div className="flex h-full min-h-0">
-      <aside className="flex w-[340px] shrink-0 flex-col border-r border-line">
+      <aside className="flex w-[376px] shrink-0 flex-col border-r border-line">
         <div className="space-y-2.5 p-3">
-          <Input
-            type="search"
-            autoFocus
-            aria-label="Search models"
-            placeholder="Search models on Hugging Face"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-          />
-          <div className="flex items-center justify-between gap-2">
-            <Segmented label="Filter" value={filter} options={FILTERS} onChange={setFilter} />
+          <div className="flex items-center gap-2">
+            <Input
+              type="search"
+              autoFocus
+              aria-label="Search models"
+              placeholder="Search models on Hugging Face"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
             <Select
               aria-label="Show fit for GPU"
               title="Show what fits this GPU"
@@ -291,16 +379,39 @@ export const DiscoverView: React.FC<DiscoverViewProps> = ({ app, onRun, onShowDo
               ))}
             </Select>
           </div>
+          <Segmented label="Filter" value={filter} options={FILTERS} onChange={setFilter} />
         </div>
         <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
           {error && <p className="p-3 text-bad">{error}</p>}
-          {!error && results === null && <p className="p-3 text-dim">Loading models</p>}
-          {!error && results?.length === 0 && (
+          {imagesOnly &&
+            shownImages.map((m) => (
+              <button
+                key={m.id}
+                type="button"
+                aria-current={m === selectedImage}
+                onClick={() => setSelected(m.id)}
+                className={`block w-full rounded-md px-3 py-2 text-left ${m === selectedImage ? "bg-hover" : "hover:bg-hover/60"}`}
+              >
+                <div className="truncate font-medium">{m.name}</div>
+                <div className="flex justify-between gap-2 text-xs text-dim">
+                  <span className="truncate">
+                    {m.author} · {m.can_edit ? "creates and edits" : "creates"}
+                  </span>
+                  <span className="tabular-nums">{formatBytes(m.size_bytes)}</span>
+                </div>
+              </button>
+            ))}
+          {imagesOnly && imageModels.length > 0 && shownImages.length === 0 && (
+            <Empty title="No matching image model" />
+          )}
+          {!imagesOnly && !error && results === null && <p className="p-3 text-dim">Loading models</p>}
+          {!imagesOnly && !error && results?.length === 0 && (
             <Empty title="No models found">
               <p className="text-dim">Try a shorter name, such as "qwen" or "gemma".</p>
             </Empty>
           )}
-          {!error &&
+          {!imagesOnly &&
+            !error &&
             results?.map((m) => {
               const fit = m.est_size_gb ? FIT_LABEL[estimateFit(m.est_size_gb, vram, 8192).fit] : null;
               return (
@@ -330,7 +441,17 @@ export const DiscoverView: React.FC<DiscoverViewProps> = ({ app, onRun, onShowDo
         </div>
       </aside>
       <div className="min-w-0 flex-1 overflow-y-auto">
-        {selected ? (
+        {imagesOnly ? (
+          selectedImage && (
+            <ImageModelDetail
+              key={selectedImage.id}
+              model={selectedImage}
+              app={app}
+              onRun={onRun}
+              onShowDownloads={onShowDownloads}
+            />
+          )
+        ) : selected ? (
           <Detail
             key={selected}
             repoId={selected}

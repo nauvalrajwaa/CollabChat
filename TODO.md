@@ -1,13 +1,13 @@
 # TODO.md — CollabChat
 
-Status: active. App macOS sudah dipaket dan lulus uji nyata di T4; alur Google Drive belum diuji nyata.
-Updated: 2026-12-30
+Status: active. Drive, lampiran, pembuatan gambar, dan model online sudah jalan; versi terbaru terpasang di /Applications.
+Updated: 2026-12-31
 
 ## Now
-- [ ] Uji Drive bersama user (perlu persetujuan akses Drive): simpan model kecil dari Discover, Load dari Models, lalu hapus
+- (kosong)
 
 ## Next
-- [ ] Uji vLLM dan model bergambar (mmproj) di L4
+- [ ] Coba satu provider asli dengan API key user (baru diuji dengan server palsu di Mac ini)
+- [ ] Uji vLLM di L4, termasuk input gambar/video
 - [ ] Simpan cache kompilasi CUDA T4 di Drive; saat ini VM T4 baru butuh ~3 menit untuk kompilasi
-- [ ] Lampirkan gambar di chat (backend sudah memuat mmproj, UI belum punya tombolnya)
 - [ ] Opsional: Developer ID + notarisasi bila app akan dibagikan ke Mac lain

@@ -63,7 +63,7 @@ export const DriveConsentModal: React.FC<DriveConsentModalProps> = ({
       <div className="space-y-3">
         <p>
           Your models are stored in your Drive, so the Colab VM needs access to it. Google asks for
-          this once and remembers your answer.
+          this once for every new VM. After you approve, CollabChat continues by itself.
         </p>
         {prompt.expected_email && (
           <p>

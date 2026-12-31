@@ -9,7 +9,7 @@ import { Badge, Button, Empty, IconButton, PageHeader, Progress, Section, useFee
 const DownloadRow: React.FC<{ job: DownloadJob }> = ({ job }) => {
   const { attempt } = useFeedback();
   const active = isActiveDownload(job);
-  const name = job.filename === "snapshot" ? job.repo_id : (job.filename.split("/").pop() ?? job.filename);
+  const name = job.filename === "snapshot" ? job.repo_id.replace(/^image:/, "") : (job.filename.split("/").pop() ?? job.filename);
 
   const retry = () =>
     attempt(() =>
@@ -155,9 +155,11 @@ export const ModelsView: React.FC<{
                     <tr key={m.id} className="h-11">
                       <td className="truncate px-4" title={m.drive_path}>
                         <span className="font-medium">{m.name}</span>
-                        {m.mmproj_path && <span className="ml-2 text-xs text-dim">images</span>}
+                        {m.mmproj_path && <span className="ml-2 text-xs text-dim">reads images</span>}
                       </td>
-                      <td className="truncate text-dim">{m.quantization}</td>
+                      <td className="truncate text-dim">
+                        {m.engine_hint === "sd.cpp" ? "Creates images" : m.quantization}
+                      </td>
                       <td className="text-right tabular-nums text-dim">{formatBytes(m.size_bytes)}</td>
                       <td className="pr-3">
                         <div className="flex items-center justify-end gap-1.5">

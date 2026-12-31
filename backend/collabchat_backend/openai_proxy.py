@@ -216,8 +216,11 @@ def create_openai_router() -> APIRouter:
         start = time.perf_counter()
         client_ip = request.client.host if request.client else "127.0.0.1"
         raw_body = await request.body()
+        content_type = request.headers.get("content-type", "application/json")
+        # Image edits are uploaded as forms, which are passed on as they are.
+        is_form = content_type.startswith("multipart/form-data")
         try:
-            payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+            payload = json.loads(raw_body.decode("utf-8")) if raw_body and not is_form else {}
         except ValueError:
             return JSONResponse(
                 status_code=400,
@@ -247,7 +250,7 @@ def create_openai_router() -> APIRouter:
 
         engine_manager.touch_activity()
         upstream_url = f"{_upstream_base_url()}{subpath}"
-        forward_headers = {"Content-Type": "application/json"}
+        forward_headers = {"Content-Type": content_type if is_form else "application/json"}
         if auth := request.headers.get("authorization"):
             forward_headers["Authorization"] = auth
 
@@ -411,6 +414,14 @@ def create_openai_router() -> APIRouter:
     @router.post("/embeddings")
     async def embeddings(request: Request) -> Response:
         return await _proxy_post(request, "/embeddings")
+
+    @router.post("/images/generations")
+    async def image_generations(request: Request) -> Response:
+        return await _proxy_post(request, "/images/generations")
+
+    @router.post("/images/edits")
+    async def image_edits(request: Request) -> Response:
+        return await _proxy_post(request, "/images/edits")
 
     return router
 

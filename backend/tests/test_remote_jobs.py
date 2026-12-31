@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import subprocess
 import sys
 import tarfile
+import zipfile
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -177,8 +180,7 @@ def test_download_fetches_only_the_chosen_quant(tmp_path: Path, via_scratch: boo
     }
     dest, scratch = tmp_path / "dest", tmp_path / "scratch"
     script = _FAKE_HF.format(files=files) + remote_jobs.download_script(
-        "a/b",
-        ["Q4/m-Q4-00001-of-00002.gguf", "mmproj.gguf"],
+        [("a/b", ["Q4/m-Q4-00001-of-00002.gguf", "mmproj.gguf"])],
         str(dest),
         str(scratch) if via_scratch else None,
     )
@@ -260,3 +262,63 @@ def test_pick_cuda_builds_ignores_runtime_only_and_cpu_archives() -> None:
     assert [b["cuda"] for b in builds] == [[12, 8]]
     assert builds[0]["server"]["name"] == names[1]
     assert builds[0]["runtime"]["name"] == names[0]
+
+
+async def test_start_is_repeated_when_the_connection_drops(
+    vm: LocalVm, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real, attempts = vm.execute_code, []
+
+    async def flaky(session: str, code: str, timeout: float = 30.0) -> tuple[str, str, bool]:
+        attempts.append(code)
+        if len(attempts) == 1:
+            return "", "Connection was lost.", False
+        return await real(session, code, timeout)
+
+    async def no_wait(_sec: float) -> None:
+        pass
+
+    monkeypatch.setattr(vm, "execute_code", flaky)
+    monkeypatch.setattr(remote_jobs.asyncio, "sleep", no_wait)
+    assert await remote_jobs.start_process("s", "print('PID=1')") == "PID=1\n"
+    assert len(attempts) == 2
+
+
+def test_download_collects_files_of_several_repositories(tmp_path: Path) -> None:
+    dest = tmp_path / "image--x"
+    sizes = {"m.gguf": 4, "vae/v.safetensors": 5}
+    script = _FAKE_HF.format(files=sizes) + remote_jobs.download_script(
+        [("a/model", ["m.gguf"]), ("b/vae", ["vae/v.safetensors"])], str(dest)
+    )
+    event, err = _run(script)
+    assert event["type"] == "done", err
+    assert event["path"] == str(dest)
+    assert (dest / "m.gguf").stat().st_size == 4
+    assert (dest / "vae/v.safetensors").stat().st_size == 5
+
+
+def test_image_engine_install_restores_links_and_checks_the_file(tmp_path: Path) -> None:
+    archive = tmp_path / "sd-test.zip"
+    with zipfile.ZipFile(archive, "w") as z:
+        z.writestr("sd-server", '#!/bin/sh\ncat "$(dirname "$0")/lib.so.1"\n')
+        z.writestr("lib.so.1.2", "library")
+        link = zipfile.ZipInfo("lib.so.1")
+        link.external_attr = 0o120777 << 16
+        z.writestr(link, "lib.so.1.2")
+    build = {
+        "name": "sd-test-download.zip",
+        "url": archive.as_uri(),
+        "size": archive.stat().st_size,
+        "sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
+    }
+    bin_dir = tmp_path / "bin"
+
+    def install(build: dict[str, Any]) -> dict[str, Any]:
+        cfg = {"build": build, "bin_dir": str(bin_dir), "ld_library_path": ""}
+        return _run(remote_jobs._script(remote_jobs._SD_BODY, cfg))[0]
+
+    assert "damaged" in install({**build, "sha256": "0" * 64})["error"]
+    assert install(build)["type"] == "done"
+    assert (bin_dir / "lib.so.1").read_text() == "library"
+    archive.unlink()
+    assert install(build)["type"] == "done"  # already there, so nothing is downloaded

@@ -9,6 +9,7 @@ import type {
 import { completeOAuth, generateSshKey, logoutAuth, startOAuth, updateSettings } from "../lib/api";
 import { formatRelativeTime, openExternal, type Tone } from "../lib/format";
 import type { AppState } from "../lib/useAppState";
+import { ProvidersSection } from "../components/ProvidersSection";
 import { Button, Dot, Input, Modal, PageHeader, Row, Section, Segmented, Select, useFeedback } from "../components/ui";
 
 const STATUS_TONE: Record<PermissionCheckItem["status"], Tone> = {
@@ -201,6 +202,8 @@ export const SettingsView: React.FC<{ app: AppState }> = ({ app }) => {
             ))}
           </Section>
         )}
+
+        <ProvidersSection app={app} />
 
         <Section title="Models">
           <Row label="Preferred GPU" help="Used when the model fits. Otherwise CollabChat suggests one that does.">

@@ -10,8 +10,9 @@ flowchart LR
     Ext["External Clients\n(Cursor, Cline, Python SDK)"] <--> OAI["OpenAI Proxy Server\n127.0.0.1:1234/v1"]
     OAI <--> API
     API <--> CLI["colab_cli v0.8.1\n(Auth, CCU, Sessions, DriveFS Hook)"]
+    API <--> PROV["Online providers\n(user's own API keys, Keychain)"]
     API <--> SSH["OpenSSH -L 18080:127.0.0.1:28080\n(ProxyCommand: colab ssh --proxy-mode)"]
-    SSH <--> ENG["Colab GPU VM (T4/L4/A100/H100)\nllama-server OR vLLM :28080"]
+    SSH <--> ENG["Colab GPU VM (T4/L4/A100/H100)\nllama-server, vLLM or sd-server :28080"]
     ENG <--> NVME["VM NVMe Staging\n/content/models"]
     NVME <--> DRV["Google Drive FUSE\n/content/drive/MyDrive/CollabChat/models"]
 ```
@@ -25,10 +26,10 @@ Audited directly from `colab_cli/auth.py`, `colab_cli/common.py`, `colab_cli/com
 | **CLI OAuth2 Access Token** | Bearer token in OS Keychain (`google-colab-cli/oauth_token`) | **1 hour (3600s)** | **Yes** (`google.oauth2.credentials.Credentials.refresh`) | Transparently refreshed before API calls; verified via `/api/auth/verify` against `oauth2.googleapis.com/tokeninfo`. |
 | **CLI OAuth2 Refresh Token** | Google Cloud SDK production client (`764086051850-...`) | **Long-lived (up to 6 months unused)** | N/A | **Not** subject to the 7-day GCP "Testing" app cap for personal `@gmail.com` accounts. Invalidated only on 6-month inactivity, password reset, manual revocation, 100-token FIFO eviction, or Google Workspace org session policy. |
 | **Runtime Proxy Token** | `runtimeProxyInfo.token` for Jupyter kernel & `/colab/ssh` WS | **1 hour (3600s)** | **Yes** (`TOKEN_REFRESH_MARGIN = 5m`) | `colab_cli` v0.8.1 auto-refreshes via `list_assignments()`. CollabChat adds an **SSH Tunnel Watchdog** that refreshes the proxy token and reconnects `-L` without killing `llama-server`/`vLLM`. |
-| **Google Drive Mount (`dfs_ephemeral`)** | Colab `credentials-propagation` hook for FUSE `/content/drive` | **Per-VM runtime (~12–24h or ~90m idle)** | **Auto-propagated when account consent is active** | If account Drive consent is active, `dryrun=true` returns `success: true` (zero-click mount). If Google requires re-consent, CollabChat intercepts `unauthorized_redirect_uri` and opens the in-app **Drive Consent Modal** (no terminal TTY needed). |
+| **Google Drive Mount (`dfs_ephemeral`)** | Colab `credentials-propagation` hook for FUSE `/content/drive` | **Per-VM runtime (~12–24h or ~90m idle)** | **No** | Google asks for approval once for every new VM (seen in live tests). CollabChat intercepts `unauthorized_redirect_uri`, opens the in-app **Drive Consent Modal**, then polls with `dryrun=true` and continues as soon as the approval is there. Downloads prefer a running VM that already has Drive, which avoids another approval. |
 | **Colab VM Runtime** | Assigned T4 / L4 / G4 / A100 / H100 / CPU VM | **~12h standard / ~24h Pro+ / ~90m idle** | No | Protected by **Auto-Idle Shutdown Watchdog** and **Electron Quit Guard** to prevent Compute Unit leakage. |
 
-## 3. Dual Inference Engine & Hybrid Drive Storage
+## 3. Inference Engines & Hybrid Drive Storage
 
 - **`llama.cpp` (`llama-server`)**:
   - Default engine for GGUF & **Unsloth Dynamic 2.0 GGUF** models.
@@ -37,12 +38,23 @@ Audited directly from `colab_cli/auth.py`, `colab_cli/common.py`, `colab_cli/com
   - Supports `--ctx-size`, `--n-gpu-layers`, `--flash-attn`, `--cache-type-k/v`, `--mmproj` vision adapters, `--jinja`, and `--reasoning-format deepseek`.
 - **`vLLM`**:
   - Optional high-throughput engine for safetensors, FP8, and AWQ models on L4, A100, and H100.
+- **`stable-diffusion.cpp` (`sd-server`)**:
+  - Creates and edits images. The models are listed in `image_models.py`, since each one combines files of several repositories. They are saved on Drive as one folder, `image--<id>`.
+  - One pinned, checksummed build (`SD_BUILD` in `remote_jobs.py`), because its options change between releases.
 - **Hybrid Smart Storage**:
   - **Permanent library**: `MyDrive/CollabChat/models/` on Google Drive + local SQLite metadata cache (`drive_models`) so the model catalog stays browsable even when all Colab VMs are stopped.
   - **Cheap CPU VM Downloader**: Downloads Hugging Face weights directly into Drive on a low-cost CPU runtime (~0.07–0.26 CU/hr instead of burning A100 CU), and stops that VM after Drive has confirmed the upload.
   - **Stage-to-NVMe vs Direct-Drive**: Toggle between fast-copying model weights to local VM NVMe (`/content/models`) for optimal load/inference speed or streaming directly from Google Drive FUSE.
 
-## 4. macOS App
+## 4. Chat, Attachments & Online Providers
+
+- `chat.py` answers with the engine on the VM or with a provider. It turns stored messages into the format of llama.cpp, vLLM, OpenAI-compatible APIs or Anthropic's Messages API.
+- What a model accepts comes from llama.cpp's `/props`, a model's `config.json` (vLLM) or the provider's model list. Where a provider does not say, the model's name decides.
+- `attachments.py` converts files on arrival with the tools macOS ships: images to PNG or JPEG of at most 2048 px, audio to 16 kHz WAV (MP3 is kept), documents to text. They are stored in `~/.collabchat/attachments` and deleted with their message.
+- `providers.py` keeps API keys in the Keychain (service `CollabChat`). They are never in the database or logs, and the UI cannot read them back. A key is only sent over https, except to addresses on the local network.
+- When a provider rejects an optional setting such as `temperature`, the request is repeated without it.
+
+## 5. macOS App
 
 - `scripts/build-mac.sh` copies a standalone Python 3.13, installs the locked runtime dependencies, compiles them, and packs everything into `CollabChat.app`. The signature is ad-hoc.
 - The UI is served from `app://collabchat` with a strict Content-Security-Policy. The sidecar rejects requests from any other web origin.

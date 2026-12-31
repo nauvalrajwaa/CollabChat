@@ -8,20 +8,19 @@ import json
 import logging
 import os
 import signal
-import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
-import anyio
 import httpx
 import uvicorn
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
-from collabchat_backend import __version__
+from collabchat_backend import __version__, attachments
+from collabchat_backend.chat import add_user_message, answer
 from collabchat_backend.colab_bridge import ColabBridgeError, colab_bridge
 from collabchat_backend.config import settings
 from collabchat_backend.db import db
@@ -30,14 +29,14 @@ from collabchat_backend.engine_manager import engine_manager
 from collabchat_backend.event_bus import event_bus
 from collabchat_backend.gpu_catalog import GPU_CATALOG
 from collabchat_backend.hf_hub import hf_hub
-from collabchat_backend.openai_proxy import (
-    ThinkStreamBuffer,
-    create_openai_router,
-    openai_server,
-)
+from collabchat_backend.image_models import IMAGE_MODELS
+from collabchat_backend.openai_proxy import create_openai_router, openai_server
+from collabchat_backend.providers import PRESETS, ProviderError, providers
 from collabchat_backend.schemas import (
+    AddProviderRequest,
     ApiRequestLog,
     AppSettingsModel,
+    Attachment,
     AuthVerificationReport,
     ColabSessionInfo,
     ConversationDetail,
@@ -57,13 +56,16 @@ from collabchat_backend.schemas import (
     HubModelSummary,
     HubRepoDetail,
     IdlePolicyRequest,
+    ImageModel,
     LoadModelRequest,
-    MessageMetrics,
     MountDriveRequest,
     MountDriveResponse,
     OAuthCompleteRequest,
     OAuthStartResponse,
     OpenAIServerStatus,
+    Provider,
+    ProviderModel,
+    ProviderPreset,
     SessionsListResponse,
     SshKeyGenerateRequest,
     SshKeyGenerateResponse,
@@ -97,6 +99,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     """Initialize SQLite DB, bind event loop, start idle watchdog and optional OpenAI server."""
     event_bus.bind_loop(asyncio.get_running_loop())
     await db.init()
+    await attachments.remove_unused(include_unsent=True)
     await engine_manager.start_watchdog()
 
     app_cfg = await db.get_settings()
@@ -400,6 +403,11 @@ async def hub_search(
     return await hf_hub.search_models(q=q, filter_tag=filter_tag, gpu=gpu, limit=limit)
 
 
+@app.get("/api/hub/image-models", response_model=list[ImageModel])
+async def hub_image_models() -> list[ImageModel]:
+    return list(IMAGE_MODELS)
+
+
 @app.get("/api/hub/repo/{repo_id:path}", response_model=HubRepoDetail)
 async def hub_repo_detail(repo_id: str) -> HubRepoDetail:
     try:
@@ -503,6 +511,7 @@ async def chats_delete(chat_id: str) -> dict[str, Any]:
     ok = await db.delete_conversation(chat_id)
     if not ok:
         raise HTTPException(status_code=404, detail=f"Conversation '{chat_id}' not found.")
+    await attachments.remove_unused()
     return {"ok": True, "id": chat_id}
 
 
@@ -511,194 +520,104 @@ async def chats_delete_message(chat_id: str, message_id: str) -> dict[str, Any]:
     ok = await db.delete_message(chat_id, message_id)
     if not ok:
         raise HTTPException(status_code=404, detail="Message not found.")
+    await attachments.remove_unused()
     return {"ok": True, "id": message_id}
 
 
 @app.post("/api/chats/{chat_id}/messages/stream")
 async def chats_stream_message(chat_id: str, req: StreamMessageRequest) -> StreamingResponse:
-    conv = await db.get_conversation(chat_id)
-    if conv is None:
-        raise HTTPException(status_code=404, detail=f"Conversation '{chat_id}' not found.")
-
     if req.regenerate_from_message_id:
         await db.delete_messages_from(chat_id, req.regenerate_from_message_id)
-        conv = await db.get_conversation(chat_id)
-        assert conv is not None
-
-    user_msg = None
-    cleaned_content = req.content.strip()
-    if cleaned_content and (
-        not conv.messages
-        or conv.messages[-1].role != "user"
-        or conv.messages[-1].content != req.content
-    ):
-        user_msg = await db.add_message(chat_id, "user", req.content)
-        if conv.title == "New Chat":
-            auto_title = cleaned_content[:48] + ("..." if len(cleaned_content) > 48 else "")
-            await db.update_conversation(chat_id, UpdateConversationRequest(title=auto_title))
-        conv = await db.get_conversation(chat_id)
-        assert conv is not None
-
-    params = req.params or conv.params
-    system_prompt = req.system_prompt if req.system_prompt is not None else conv.system_prompt
+        await attachments.remove_unused()
+    chat = await db.get_conversation(chat_id)
+    if chat is None:
+        raise HTTPException(status_code=404, detail=f"Conversation '{chat_id}' not found.")
+    user_message = await add_user_message(chat, req)
 
     async def _stream_events() -> AsyncIterator[str]:
-        if user_msg is not None:
-            yield _sse_format("user_message", user_msg.model_dump())
-
-        if engine_manager.status.state != "running" or not engine_manager.status.tunnel_connected:
-            yield _sse_format(
-                "error",
-                {"message": "No model is currently loaded on a Colab GPU. Load a model first."},
-            )
+        if user_message is not None:
+            yield _sse_format("user_message", user_message.model_dump())
+        current = await db.get_conversation(chat_id)
+        if current is None:
             return
-
-        engine_manager.touch_activity()
-        active_model = engine_manager.status.model_name or "local-model"
-        await db.set_conversation_model(chat_id, active_model)
-
-        openai_messages: list[dict[str, str]] = []
-        if system_prompt.strip():
-            openai_messages.append({"role": "system", "content": system_prompt})
-        for m in conv.messages:
-            if m.role in ("user", "assistant"):
-                openai_messages.append({"role": m.role, "content": m.content})
-
-        payload: dict[str, Any] = {
-            "model": active_model,
-            "messages": openai_messages,
-            "stream": True,
-            "stream_options": {"include_usage": True},
-            "temperature": params.temperature,
-            "top_p": params.top_p,
-            "max_tokens": params.max_tokens,
-        }
-        if params.seed is not None:
-            payload["seed"] = params.seed
-        if params.stop:
-            payload["stop"] = params.stop
-        if engine_manager.status.engine == "llama.cpp":
-            payload["top_k"] = params.top_k
-            payload["repeat_penalty"] = params.repeat_penalty
-            payload["chat_template_kwargs"] = {"enable_thinking": params.enable_thinking}
-
-        upstream_url = (
-            f"http://127.0.0.1:{engine_manager.status.tunnel_local_port}/v1/chat/completions"
-        )
-        splitter = ThinkStreamBuffer()
-        content_acc: list[str] = []
-        reasoning_acc: list[str] = []
-        start_t = time.perf_counter()
-        first_token_t: float | None = None
-        prompt_tokens: int | None = None
-        completion_tokens: int | None = None
-        chunk_count = 0
-
-        try:
-            async with (
-                httpx.AsyncClient(timeout=None) as client,
-                client.stream("POST", upstream_url, json=payload) as resp,
-            ):
-                if resp.status_code >= 400:
-                    err_body = (await resp.aread()).decode("utf-8", errors="replace")
-                    yield _sse_format(
-                        "error",
-                        {"message": f"Engine HTTP {resp.status_code}: {err_body[:400]}"},
-                    )
-                    return
-
-                async for line in resp.aiter_lines():
-                    if not line.startswith("data: "):
-                        continue
-                    raw_data = line[6:].strip()
-                    if raw_data == "[DONE]":
-                        break
-                    try:
-                        chunk = json.loads(raw_data)
-                    except ValueError:
-                        continue
-
-                    usage = chunk.get("usage")
-                    if isinstance(usage, dict):
-                        prompt_tokens = usage.get("prompt_tokens", prompt_tokens)
-                        completion_tokens = usage.get("completion_tokens", completion_tokens)
-
-                    choices = chunk.get("choices") or []
-                    if not choices:
-                        continue
-                    delta = choices[0].get("delta") or {}
-                    raw_content = delta.get("content") or ""
-                    raw_reasoning = delta.get("reasoning_content") or delta.get("reasoning")
-                    if raw_content or raw_reasoning:
-                        if first_token_t is None:
-                            first_token_t = time.perf_counter()
-                        chunk_count += 1
-
-                    vis_chunk, reason_chunk = splitter.feed(raw_content, raw_reasoning)
-                    if reason_chunk:
-                        reasoning_acc.append(reason_chunk)
-                        yield _sse_format("reasoning", {"delta": reason_chunk})
-                    if vis_chunk:
-                        content_acc.append(vis_chunk)
-                        yield _sse_format("token", {"delta": vis_chunk})
-
-            rem_vis, rem_reason = splitter.flush()
-            if rem_reason:
-                reasoning_acc.append(rem_reason)
-                yield _sse_format("reasoning", {"delta": rem_reason})
-            if rem_vis:
-                content_acc.append(rem_vis)
-                yield _sse_format("token", {"delta": rem_vis})
-
-            total_ms = (time.perf_counter() - start_t) * 1000.0
-            ttft_ms = (first_token_t - start_t) * 1000.0 if first_token_t is not None else total_ms
-            final_comp_tokens = completion_tokens if completion_tokens is not None else chunk_count
-            gen_s = (
-                max(0.05, time.perf_counter() - first_token_t)
-                if first_token_t is not None
-                else max(0.05, total_ms / 1000.0)
-            )
-            tok_per_sec = round(final_comp_tokens / gen_s, 2) if final_comp_tokens > 0 else 0.0
-
-            metrics = MessageMetrics(
-                tok_per_sec=tok_per_sec,
-                ttft_ms=round(ttft_ms, 1),
-                prompt_tokens=prompt_tokens,
-                completion_tokens=final_comp_tokens or None,
-                total_ms=round(total_ms, 1),
-                model_id=active_model,
-                gpu=engine_manager.status.gpu,
-            )
-            yield _sse_format("metrics", metrics.model_dump())
-
-            full_content = "".join(content_acc)
-            full_reasoning = "".join(reasoning_acc) or None
-            assistant_msg = await db.add_message(
-                chat_id,
-                "assistant",
-                full_content,
-                reasoning=full_reasoning,
-                metrics=metrics,
-            )
-            engine_manager.touch_activity()
-            yield _sse_format("done", assistant_msg.model_dump())
-        except asyncio.CancelledError:
-            partial = "".join(content_acc)
-            if partial or reasoning_acc:
-                # The surrounding scope is already cancelled, so an unshielded await would not run.
-                with anyio.CancelScope(shield=True):
-                    await db.add_message(
-                        chat_id,
-                        "assistant",
-                        partial,
-                        reasoning="".join(reasoning_acc) or None,
-                    )
-            raise
-        except Exception as exc:
-            logger.exception("Chat stream error")
-            yield _sse_format("error", {"message": str(exc)})
+        async with contextlib.aclosing(answer(current, req)) as events:
+            async for name, payload in events:
+                yield _sse_format(name, payload)
 
     return StreamingResponse(_stream_events(), media_type="text/event-stream")
+
+
+# ----------------------------------------------------------------------
+# Attachments
+# ----------------------------------------------------------------------
+
+
+@app.post("/api/attachments", response_model=Attachment)
+async def attachments_upload(
+    request: Request, name: str = Query(min_length=1, max_length=255)
+) -> Attachment:
+    """Store a file, sent as the raw request body, for the next message."""
+    limit = attachments.MAX_BYTES[attachments.kind_of(name)]
+    data = bytearray()
+    async for chunk in request.stream():
+        data += chunk
+        if len(data) > limit:
+            break  # save_upload reports the limit
+    try:
+        return await attachments.save_upload(name, bytes(data))
+    except attachments.AttachmentError as exc:
+        raise HTTPException(status_code=422, detail=f"{name}: {exc}") from exc
+
+
+@app.get("/api/attachments/{attachment_id}")
+async def attachments_get(attachment_id: str) -> FileResponse:
+    found = await db.get_attachments([attachment_id])
+    if not found or not attachments.file_path(found[0]).exists():
+        raise HTTPException(status_code=404, detail="This file no longer exists.")
+    return FileResponse(
+        attachments.file_path(found[0]),
+        media_type=found[0].mime,
+        filename=found[0].name,
+        content_disposition_type="inline",
+        headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=86400"},
+    )
+
+
+# ----------------------------------------------------------------------
+# Online Providers
+# ----------------------------------------------------------------------
+
+
+@app.exception_handler(ProviderError)
+async def _provider_error(_request: Request, exc: ProviderError) -> JSONResponse:
+    return JSONResponse({"detail": str(exc)}, status_code=400)
+
+
+@app.get("/api/providers/presets", response_model=list[ProviderPreset])
+async def providers_presets() -> list[ProviderPreset]:
+    return list(PRESETS)
+
+
+@app.get("/api/providers", response_model=list[Provider])
+async def providers_list() -> list[Provider]:
+    return await db.list_providers()
+
+
+@app.post("/api/providers", response_model=Provider)
+async def providers_add(req: AddProviderRequest) -> Provider:
+    return await providers.add(req)
+
+
+@app.delete("/api/providers/{provider_id}")
+async def providers_remove(provider_id: str) -> dict[str, Any]:
+    if not await providers.remove(provider_id):
+        raise HTTPException(status_code=404, detail="This provider was already removed.")
+    return {"ok": True, "id": provider_id}
+
+
+@app.get("/api/providers/{provider_id}/models", response_model=list[ProviderModel])
+async def providers_models(provider_id: str) -> list[ProviderModel]:
+    return await providers.list_models(provider_id)
 
 
 # ----------------------------------------------------------------------

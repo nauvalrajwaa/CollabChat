@@ -4,13 +4,17 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, computed_field
 
 HealthLevel = Literal["ok", "info", "warn", "error"]
 GpuTier = Literal["CPU", "T4", "L4", "G4", "A100", "H100"]
-EngineType = Literal["llama.cpp", "vllm"]
+EngineType = Literal["llama.cpp", "vllm", "sd.cpp"]
 StorageMode = Literal["stage_nvme", "direct_drive"]
 VramFitLevel = Literal["full_gpu", "tight_fit", "partial_offload", "too_large"]
+AttachmentKind = Literal["image", "audio", "video", "document"]
+# What a model can take in besides text. Documents are sent as text, so every chat model reads them.
+MediaKind = Literal["image", "audio", "video"]
+ProviderKind = Literal["openai", "anthropic"]
 
 
 class HealthResponse(BaseModel):
@@ -173,6 +177,9 @@ class EngineStatus(BaseModel):
     gpu_layers: int = -1
     flash_attention: bool = True
     kv_cache_quant: str = "q8_0"
+    # Media the running model accepts, and whether it answers with images instead of text.
+    inputs: list[MediaKind] = Field(default_factory=list)
+    creates_images: bool = False
     idle_timeout_min: int = 45
     stop_vm_on_idle: bool = True
     last_activity_at: str | None = None
@@ -354,6 +361,74 @@ class DownloadJob(BaseModel):
     updated_at: str
 
 
+class ImageModelPart(BaseModel):
+    """One file of an image model and the sd-server option that takes it."""
+
+    option: str
+    repo_id: str
+    filename: str
+    size_bytes: int
+
+
+class ImageModel(BaseModel):
+    id: str
+    name: str
+    author: str
+    license: str
+    description: str
+    can_edit: bool
+    steps: int
+    parts: list[ImageModelPart]
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def size_bytes(self) -> int:
+        return sum(p.size_bytes for p in self.parts)
+
+
+class Attachment(BaseModel):
+    """A file in a message, stored in `settings.attachments_dir`."""
+
+    id: str
+    name: str
+    kind: AttachmentKind
+    mime: str
+    size_bytes: int
+    stored_name: str
+
+
+class Provider(BaseModel):
+    """An online model service used with the user's own API key, which stays in the Keychain."""
+
+    id: str
+    name: str
+    kind: ProviderKind
+    base_url: str
+
+
+class ProviderPreset(BaseModel):
+    name: str
+    kind: ProviderKind
+    base_url: str
+    key_url: str
+
+
+class AddProviderRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=60)
+    kind: ProviderKind = "openai"
+    base_url: str
+    api_key: str = ""
+
+
+class ProviderModel(BaseModel):
+    id: str
+    name: str
+    inputs: list[MediaKind] = Field(default_factory=list)
+    creates_images: bool = False
+    max_output_tokens: int | None = None
+    thinking_modes: list[str] = Field(default_factory=list)
+
+
 class InferenceParams(BaseModel):
     temperature: float = 0.7
     top_p: float = 0.9
@@ -382,6 +457,7 @@ class ChatMessage(BaseModel):
     content: str
     reasoning: str | None = None
     metrics: MessageMetrics | None = None
+    attachments: list[Attachment] = Field(default_factory=list)
     created_at: str
 
 
@@ -417,6 +493,11 @@ class StreamMessageRequest(BaseModel):
     params: InferenceParams | None = None
     system_prompt: str | None = None
     regenerate_from_message_id: str | None = None
+    attachment_ids: list[str] = Field(default_factory=list, max_length=20)
+    # A model of an online provider; without these the model on the Colab GPU answers.
+    provider_id: str | None = None
+    provider_model: str | None = None
+    image_size: str | None = Field(default=None, pattern=r"^\d{3,4}x\d{3,4}$")
 
 
 class OpenAIServerStatus(BaseModel):

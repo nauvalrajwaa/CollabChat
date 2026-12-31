@@ -10,7 +10,9 @@ import os
 import shutil
 import subprocess
 import threading
+import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
@@ -100,6 +102,28 @@ class _PendingConsentState:
     cancelled: bool = False
 
 
+def _wait_for_approval(
+    pending: _PendingConsentState,
+    dry_run: Callable[[], Any],
+    timeout_sec: float,
+    poll_sec: float = 4.0,
+) -> bool:
+    """Wait until the user approves Drive in the browser, says so, or cancels.
+
+    `dry_run` asks Google whether the approval is there, so the user need not come back to say it.
+    """
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        if pending.event.wait(timeout=min(poll_sec, max(0.0, deadline - time.monotonic()))):
+            return True
+        try:
+            if _parse_propagation_response(dry_run()).get("success"):
+                return True
+        except Exception as exc:
+            logger.debug("Drive approval check failed: %s", exc)
+    return False
+
+
 def build_expiration_matrix() -> list[TokenLifecycleInfo]:
     """Return factual lifecycle details for every Colab & OAuth2 credential layer."""
     return [
@@ -131,8 +155,8 @@ def build_expiration_matrix() -> list[TokenLifecycleInfo]:
             layer="Google Drive on a VM",
             token_type="Colab -> Drive Credential Propagation",
             lifetime="As long as the VM lives",
-            auto_refresh=True,
-            notes="Each new VM is mounted again automatically. Google remembers your approval, so you are only asked again if it is revoked.",
+            auto_refresh=False,
+            notes="Google asks for your approval once for every new VM. CollabChat reuses a VM that already has access whenever it can.",
             remediation="Approve in the dialog when asked, with the same Google account.",
         ),
         TokenLifecycleInfo(
@@ -1175,7 +1199,7 @@ class ColabBridge:
                         mount_path=path,
                         created_at=utc_now_iso(),
                         status="waiting",
-                        message="Approve Google Drive access in browser, then click Confirm.",
+                        message="Approve Google Drive access in your browser.",
                     )
                     pending = _PendingConsentState(prompt=prompt)
                     self._pending_consents[request_id] = pending
@@ -1199,7 +1223,17 @@ class ColabBridge:
                         ),
                     )
 
-                    signaled = pending.event.wait(timeout=float(timeout_sec))
+                    signaled = _wait_for_approval(
+                        pending,
+                        lambda: auth_session.request(
+                            "POST",
+                            url,
+                            params=params,
+                            headers=headers,
+                            files={"file_id": (None, "empty.ipynb")},
+                        ),
+                        float(timeout_sec),
+                    )
                     if not signaled or pending.cancelled:
                         pending.prompt.status = "cancelled" if pending.cancelled else "failed"
                         pending.prompt.message = (

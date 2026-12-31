@@ -11,6 +11,7 @@ import {
   Unplug,
 } from "lucide-react";
 import { isLoading, type AppState } from "../lib/useAppState";
+import type { ActiveModel } from "../lib/activeModel";
 import { formatVram } from "../lib/format";
 import { Badge, Button, Dot, IconButton } from "./ui";
 
@@ -26,14 +27,16 @@ const NAV: { id: View; label: string; icon: typeof Cpu }[] = [
 
 export const TitleBar: React.FC<{
   app: AppState;
+  active: ActiveModel;
   onPickModel: () => void;
   onEject: () => void;
   ejecting: boolean;
-}> = ({ app, onPickModel, onEject, ejecting }) => {
+}> = ({ app, active, onPickModel, onEject, ejecting }) => {
   const { engine } = app;
   const loading = isLoading(engine);
   const running = engine?.state === "running";
   const pct = engine?.progress_pct;
+  const online = active.provider !== null;
 
   return (
     <header className="app-drag flex h-11 shrink-0 items-center justify-center gap-1.5 border-b border-line bg-sidebar px-24">
@@ -44,11 +47,13 @@ export const TitleBar: React.FC<{
         className="app-no-drag flex h-7 w-full max-w-lg items-center gap-2.5 rounded-md border border-line-strong bg-bg px-3 transition-colors hover:bg-hover"
       >
         <Dot
-          tone={running ? "ok" : loading ? "accent" : engine?.state === "error" ? "bad" : "neutral"}
-          pulse={loading}
+          tone={online || running ? "ok" : loading ? "accent" : engine?.state === "error" ? "bad" : "neutral"}
+          pulse={loading && !online}
         />
         <span className="min-w-0 flex-1 truncate text-left">
-          {running || loading ? (
+          {online ? (
+            <span className="font-medium">{active.name}</span>
+          ) : running || loading ? (
             <>
               <span className="font-medium">{engine?.model_name}</span>
               {loading && (
@@ -65,11 +70,16 @@ export const TitleBar: React.FC<{
             </span>
           )}
         </span>
-        {running && <Badge>{engine?.gpu}</Badge>}
+        {(online || running) && <Badge>{active.place}</Badge>}
         <ChevronDown className="size-3.5 text-dim" />
       </button>
       {(running || loading) && (
-        <Button className="app-no-drag" onClick={onEject} busy={ejecting}>
+        <Button
+          className="app-no-drag"
+          onClick={onEject}
+          busy={ejecting}
+          title={`${loading ? "Stop loading" : "Unload"} ${engine?.model_name} on the ${engine?.gpu} GPU`}
+        >
           {loading ? "Cancel" : "Eject"}
         </Button>
       )}

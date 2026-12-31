@@ -12,6 +12,7 @@ import type {
   GpuSpec,
   GpuTelemetry,
   OpenAIServerStatus,
+  Provider,
   SessionsListResponse,
   UsageInfo,
 } from "../types/api";
@@ -28,6 +29,7 @@ import {
   getOpenAIServerLogs,
   getOpenAIServerStatus,
   getPendingDriveConsents,
+  getProviders,
   getSettings,
   verifyAuth,
 } from "./api";
@@ -56,6 +58,8 @@ export interface AppState {
   requests: ApiRequestLog[];
   settings: AppSettingsModel | null;
   consent: DriveConsentPrompt | null;
+  /** Null until loaded. */
+  providers: Provider[] | null;
   refresh: () => Promise<void>;
   refreshAuth: () => Promise<void>;
   setEngine: (next: EngineStatus) => void;
@@ -63,6 +67,7 @@ export interface AppState {
   setServer: (next: OpenAIServerStatus) => void;
   setDrive: (next: DriveModelsResponse) => void;
   setConsent: (next: DriveConsentPrompt | null) => void;
+  refreshProviders: () => Promise<void>;
   clearLogs: () => void;
   clearRequests: () => void;
 }
@@ -84,6 +89,12 @@ export function useAppState(): AppState {
   const [settings, setSettings] = useState<AppSettingsModel | null>(null);
   const [consent, setConsent] = useState<DriveConsentPrompt | null>(null);
 
+  const [providers, setProviders] = useState<Provider[] | null>(null);
+
+  const refreshProviders = useCallback(async () => {
+    setProviders(await getProviders());
+  }, []);
+
   const refresh = useCallback(async () => {
     // One slow or failing source (Colab, say) must not hold back the local ones.
     const apply = <T,>(load: Promise<T>, set: (value: T) => void): Promise<void> =>
@@ -99,6 +110,7 @@ export function useAppState(): AppState {
       apply(getOpenAIServerLogs(150), setRequests),
       apply(getEngineLogs(250), setLogs),
       apply(getSettings(), setSettings),
+      apply(getProviders(), setProviders),
       apply(getPendingDriveConsents(), (list) =>
         setConsent(list.find((p) => p.status === "waiting" || p.status === "completing") ?? null)
       ),
@@ -204,6 +216,7 @@ export function useAppState(): AppState {
       requests,
       settings,
       consent,
+      providers,
       refresh,
       refreshAuth,
       setEngine,
@@ -211,9 +224,10 @@ export function useAppState(): AppState {
       setServer,
       setDrive,
       setConsent,
+      refreshProviders,
       clearLogs: () => setLogs([]),
       clearRequests: () => setRequests([]),
     }),
-    [connected, gpus, usage, sessions, engine, telemetry, logs, drive, downloads, auth, server, requests, settings, consent, refresh, refreshAuth]
+    [connected, gpus, usage, sessions, engine, telemetry, logs, drive, downloads, auth, server, requests, settings, consent, providers, refresh, refreshAuth, refreshProviders]
   );
 }

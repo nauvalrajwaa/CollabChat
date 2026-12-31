@@ -20,6 +20,12 @@ from collabchat_backend.engine_manager import engine_manager
 from collabchat_backend.event_bus import event_bus, utc_now_iso
 from collabchat_backend.gpu_catalog import extract_quantization
 from collabchat_backend.hf_hub import hf_hub
+from collabchat_backend.image_models import (
+    FOLDER_PREFIX,
+    IMAGE_MODELS,
+    REPO_PREFIX,
+    get_image_model,
+)
 from collabchat_backend.remote_jobs import download_script, run_remote_job
 from collabchat_backend.schemas import (
     DownloadJob,
@@ -33,6 +39,13 @@ logger = logging.getLogger(__name__)
 _CPU_DL_SESSION = "collabchat-dl"
 _SNAPSHOT = "snapshot"
 NO_VM_MESSAGE = "Google Drive can only be read from a running Colab VM, and none is running."
+
+
+def _folder_name(repo_id: str) -> str:
+    """Folder of a model inside the Drive library."""
+    if repo_id.startswith(REPO_PREFIX):
+        return FOLDER_PREFIX + repo_id.removeprefix(REPO_PREFIX)
+    return repo_id.replace("/", "--")
 
 
 class DriveModelManager:
@@ -120,16 +133,42 @@ class DriveModelManager:
     async def _scan(self, target: str) -> DriveModelsResponse:
         _, drive_root = await self._drive_paths()
 
+        image_models = {
+            FOLDER_PREFIX + m.id: {
+                "name": m.name,
+                "repo_id": REPO_PREFIX + m.id,
+                "files": {p.filename: p.size_bytes for p in m.parts},
+            }
+            for m in IMAGE_MODELS
+        }
         scanner_py = f"""
 import json, os, re
 
 root = {drive_root!r}
 os.makedirs(root, exist_ok=True)
 items = []
+image_models = {image_models!r}
 split_re = re.compile(r"^(.+)-(\\d{{5}})-of-(\\d{{5}})\\.gguf$", re.I)
 
 for dirpath, dirnames, filenames in os.walk(root):
     rel_dir = os.path.relpath(dirpath, root)
+    if rel_dir.startswith({FOLDER_PREFIX!r}):
+        # Several files make one image model; its text encoder is not a chat model.
+        dirnames[:] = []
+        known = image_models.get(rel_dir)
+        paths = {{os.path.join(dirpath, f): n for f, n in known["files"].items()}} if known else {{}}
+        if known and all(os.path.exists(p) and os.path.getsize(p) == n for p, n in paths.items()):
+            items.append({{
+                "name": known["name"],
+                "repo_id": known["repo_id"],
+                "filename": rel_dir,
+                "drive_path": dirpath,
+                "format": "other",
+                "size_bytes": sum(paths.values()),
+                "engine_hint": "sd.cpp",
+                "mmproj_path": None,
+            }})
+        continue
     repo_guess = None if rel_dir == "." else rel_dir.split(os.sep)[0].replace("--", "/", 1)
 
     # Check safetensors directory
@@ -242,6 +281,11 @@ print("DRIVE_SCAN_JSON=" + json.dumps(items))
     @staticmethod
     async def _resolve_file(req: DriveDownloadRequest) -> tuple[str, int]:
         """Return the file to fetch and its size, never a whole repository of GGUF variants."""
+        if req.repo_id.startswith(REPO_PREFIX):
+            image_model = get_image_model(req.repo_id)
+            if image_model is None:
+                raise ColabBridgeError(f"There is no image model {req.repo_id}.")
+            return _SNAPSHOT, image_model.size_bytes
         try:
             detail = await hf_hub.get_repo_detail(req.repo_id)
         except httpx.HTTPError as exc:
@@ -267,8 +311,7 @@ print("DRIVE_SCAN_JSON=" + json.dumps(items))
     async def start_download_to_drive(self, req: DriveDownloadRequest) -> DownloadJob:
         """Create a persistent DownloadJob and spawn remote HF->Drive download."""
         _, drive_root = await self._drive_paths()
-        repo_slug = req.repo_id.replace("/", "--")
-        target_dir = posixpath.join(drive_root, repo_slug)
+        target_dir = posixpath.join(drive_root, _folder_name(req.repo_id))
         resolved_filename, total_bytes = await self._resolve_file(req)
 
         target_path = (
@@ -317,9 +360,11 @@ print("DRIVE_SCAN_JSON=" + json.dumps(items))
             if not any(s.name == req.session_name for s in usable):
                 raise ColabBridgeError(f"Colab VM '{req.session_name}' was not found.")
             return req.session_name, req.session_name == _CPU_DL_SESSION
-        # Reusing a running VM costs nothing extra; a separate CPU VM keeps GPU hours for chat.
-        wanted = [s for s in usable if s.name == _CPU_DL_SESSION] or (
-            [] if req.use_cheap_cpu_vm else usable
+        # Google asks for approval on every new VM, so one that has Drive already comes first.
+        wanted = (
+            [s for s in usable if s.name == _CPU_DL_SESSION]
+            or [s for s in usable if s.drive_mounted]
+            or ([] if req.use_cheap_cpu_vm else usable)
         )
         if wanted:
             return wanted[0].name, wanted[0].name == _CPU_DL_SESSION
@@ -352,6 +397,9 @@ print("DRIVE_SCAN_JSON=" + json.dumps(items))
             files = [] if job.filename == _SNAPSHOT else [job.filename]
             if req.mmproj_filename:
                 files.append(req.mmproj_filename)
+            sources = [(req.repo_id, files)]
+            if image_model := get_image_model(req.repo_id):
+                sources = [(p.repo_id, [p.filename]) for p in image_model.parts]
             await self._update_and_emit(job_id, status="downloading", message="Downloading")
 
             async def on_progress(event: dict[str, Any]) -> None:
@@ -371,9 +419,8 @@ print("DRIVE_SCAN_JSON=" + json.dumps(items))
             result = await run_remote_job(
                 session_name,
                 download_script(
-                    req.repo_id,
-                    files,
-                    posixpath.join(drive_root, req.repo_id.replace("/", "--")),
+                    sources,
+                    posixpath.join(drive_root, _folder_name(req.repo_id)),
                     f"/content/collabchat_dl/{job_id}",
                 ),
                 on_progress,

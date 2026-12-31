@@ -1,6 +1,7 @@
 import type {
   ApiRequestLog,
   AppSettingsModel,
+  Attachment,
   AuthVerificationReport,
   ColabSessionInfo,
   ConversationDetail,
@@ -17,12 +18,17 @@ import type {
   HealthResponse,
   HubModelSummary,
   HubRepoDetail,
+  ImageModel,
   InferenceParams,
   LoadModelRequest,
   MessageMetrics,
   MountDriveResponse,
   OAuthStartResponse,
   OpenAIServerStatus,
+  Provider,
+  ProviderKind,
+  ProviderModel,
+  ProviderPreset,
   SessionsListResponse,
   SshKeyGenerateResponse,
   UsageInfo,
@@ -341,7 +347,7 @@ export function clearEngineLogs(): Promise<{ ok: boolean }> {
 
 // ---------- Hugging Face & Unsloth Hub ----------
 
-export type HubFilter = "all" | "unsloth" | "vision" | "vllm";
+export type HubFilter = "all" | "unsloth" | "vision" | "vllm" | "images";
 
 export function searchHubModels(
   query: string,
@@ -360,6 +366,10 @@ export function getHubRepoDetail(repoId: string): Promise<HubRepoDetail> {
     .map((seg) => encodeURIComponent(seg))
     .join("/");
   return requestJson<HubRepoDetail>(`/api/hub/repo/${safePath}`);
+}
+
+export function getImageModels(): Promise<ImageModel[]> {
+  return requestJson<ImageModel[]>("/api/hub/image-models");
 }
 
 // ---------- Google Drive Model Manager ----------
@@ -469,8 +479,57 @@ export function deleteChatMessage(
   );
 }
 
+// ---------- Attachments ----------
+
+export function uploadAttachment(file: File): Promise<Attachment> {
+  return requestJson<Attachment>(`/api/attachments?name=${encodeURIComponent(file.name || "pasted.png")}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/octet-stream" },
+    body: file,
+  });
+}
+
+export const attachmentUrl = (id: string): string => `${API_BASE}/api/attachments/${encodeURIComponent(id)}`;
+
+export async function fetchAttachment(id: string): Promise<Blob> {
+  const res = await fetch(attachmentUrl(id));
+  if (!res.ok) throw new ApiError(res.status, "This file could not be read.");
+  return res.blob();
+}
+
+// ---------- Online Providers ----------
+
+export function getProviders(): Promise<Provider[]> {
+  return requestJson<Provider[]>("/api/providers");
+}
+
+export function getProviderPresets(): Promise<ProviderPreset[]> {
+  return requestJson<ProviderPreset[]>("/api/providers/presets");
+}
+
+export function addProvider(payload: {
+  name: string;
+  kind: ProviderKind;
+  base_url: string;
+  api_key: string;
+}): Promise<Provider> {
+  return requestJson<Provider>("/api/providers", { method: "POST", body: JSON.stringify(payload) });
+}
+
+export function removeProvider(id: string): Promise<{ ok: boolean }> {
+  return requestJson(`/api/providers/${encodeURIComponent(id)}`, { method: "DELETE" });
+}
+
+export function getProviderModels(id: string): Promise<ProviderModel[]> {
+  return requestJson<ProviderModel[]>(`/api/providers/${encodeURIComponent(id)}/models`);
+}
+
+// ---------- Chat Streaming ----------
+
 export interface ChatStreamHandlers {
   onUserMessage?: (msg: { id: string; content: string }) => void;
+  /** What a slow step is doing, such as creating an image. */
+  onStatus: (message: string) => void;
   onDeltaContent: (delta: string) => void;
   onDeltaReasoning: (delta: string) => void;
   onMetrics: (metrics: MessageMetrics) => void;
@@ -485,6 +544,10 @@ export async function streamChatMessage(
     params?: InferenceParams;
     system_prompt?: string;
     regenerate_from_message_id?: string | null;
+    attachment_ids?: string[];
+    provider_id?: string | null;
+    provider_model?: string | null;
+    image_size?: string | null;
   },
   handlers: ChatStreamHandlers,
   signal?: AbortSignal
@@ -556,6 +619,11 @@ export async function streamChatMessage(
     if (type === "user_message") {
       const m = (parsed.message ?? parsed) as { id: string; content: string };
       handlers.onUserMessage?.(m);
+      return;
+    }
+
+    if (type === "status") {
+      handlers.onStatus(String(parsed.message ?? ""));
       return;
     }
 

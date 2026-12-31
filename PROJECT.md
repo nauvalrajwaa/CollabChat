@@ -1,7 +1,7 @@
 # PROJECT.md — CollabChat
 
 ## What
-CollabChat adalah aplikasi Desktop macOS (bergaya LM Studio & Unsloth Studio) untuk menjalankan Local LLM di GPU Google Colab (`T4`, `L4`, `G4`, `A100`, `H100`) menggunakan kuota Compute Units via `google-colab-cli`, lengkap dengan penyimpanan model permanen di Google Drive (`MyDrive/CollabChat/models`), downloader via CPU VM murah (~0.10 CU/jam), dual inference engine (`llama.cpp` + `vLLM`), verifikasi permission otomatis (OAuth2 + DriveFS `dfs_ephemeral` + Ed25519 SSH key), telemetry GPU & CU real-time, serta OpenAI-compatible local API server (`http://127.0.0.1:1234/v1`).
+CollabChat adalah aplikasi Desktop macOS (bergaya LM Studio & Unsloth Studio) untuk menjalankan Local LLM di GPU Google Colab (`T4`, `L4`, `G4`, `A100`, `H100`) menggunakan kuota Compute Units via `google-colab-cli`, lengkap dengan penyimpanan model permanen di Google Drive (`MyDrive/CollabChat/models`), downloader via CPU VM murah (~0.10 CU/jam), tiga mesin (`llama.cpp`, `vLLM`, `stable-diffusion.cpp` untuk gambar), lampiran gambar/audio/video/dokumen, model online lewat API key user, verifikasi permission otomatis (OAuth2 + DriveFS `dfs_ephemeral` + Ed25519 SSH key), telemetry GPU & CU real-time, serta OpenAI-compatible local API server (`http://127.0.0.1:1234/v1`).
 
 ## Stack & Tools
 - **Desktop Shell**: Electron (`v34.5.8`, native macOS frameless window `hiddenInset`, Python sidecar manager, quit guard; paket `.app` membawa Python 3.13 sendiri)
@@ -18,3 +18,5 @@ Perintah, tata letak kode, dan jebakan: lihat `CLAUDE.md`. Diagram dan masa berl
 - 2026-12-30 - Model permanen di Drive, disalin ke disk VM saat dimuat; unduhan lewat CPU VM - GPU tidak terpakai untuk mengunduh
 - 2026-12-30 - App membawa Python sendiri - app dari Finder tidak punya PATH ke uv atau Python user
 - 2026-12-30 - UI grafit netral, font sistem, satu aksen biru; hijau hanya untuk "berjalan/muat" - menggantikan tema slate + hijau
+- 2026-12-31 - `stable-diffusion.cpp` untuk membuat gambar - muat di T4 dan API-nya meniru OpenAI (ditolak: diffusers, instalasi berat dan boros RAM di VM 12 GB)
+- 2026-12-31 - API key di Keychain, bukan SQLite - key tidak ikut terbaca dari berkas data app

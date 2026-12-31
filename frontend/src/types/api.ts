@@ -1,6 +1,9 @@
 export type HealthLevel = "ok" | "info" | "warn" | "error";
 export type GpuTier = "CPU" | "T4" | "L4" | "G4" | "A100" | "H100";
-export type EngineType = "llama.cpp" | "vllm";
+export type EngineType = "llama.cpp" | "vllm" | "sd.cpp";
+/** What a model can take in besides text. */
+export type MediaKind = "image" | "audio" | "video";
+export type AttachmentKind = MediaKind | "document";
 export type StorageMode = "stage_nvme" | "direct_drive";
 export type VramFitLevel = "full_gpu" | "tight_fit" | "partial_offload" | "too_large";
 
@@ -147,6 +150,8 @@ export interface EngineStatus {
   gpu_layers: number;
   flash_attention: boolean;
   kv_cache_quant: string;
+  inputs: MediaKind[];
+  creates_images: boolean;
   idle_timeout_min: number;
   stop_vm_on_idle: boolean;
   last_activity_at: string | null;
@@ -318,6 +323,47 @@ export interface DownloadJob {
   updated_at: string;
 }
 
+export interface ImageModel {
+  id: string;
+  name: string;
+  author: string;
+  license: string;
+  description: string;
+  can_edit: boolean;
+  size_bytes: number;
+}
+
+export interface Attachment {
+  id: string;
+  name: string;
+  kind: AttachmentKind;
+  mime: string;
+  size_bytes: number;
+}
+
+export type ProviderKind = "openai" | "anthropic";
+
+export interface Provider {
+  id: string;
+  name: string;
+  kind: ProviderKind;
+  base_url: string;
+}
+
+export interface ProviderPreset {
+  name: string;
+  kind: ProviderKind;
+  base_url: string;
+  key_url: string;
+}
+
+export interface ProviderModel {
+  id: string;
+  name: string;
+  inputs: MediaKind[];
+  creates_images: boolean;
+}
+
 export interface InferenceParams {
   temperature: number;
   top_p: number;
@@ -346,6 +392,7 @@ export interface ChatMessage {
   content: string;
   reasoning: string | null;
   metrics: MessageMetrics | null;
+  attachments: Attachment[];
   created_at: string;
 }
 

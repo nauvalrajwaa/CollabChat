@@ -7,6 +7,8 @@ import logging
 import os
 import signal
 import stat
+import subprocess
+import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -257,6 +259,59 @@ async def test_drive_scan_without_result_keeps_the_known_models(
     monkeypatch.setattr(dm_mod, "colab_bridge", bridge)
     with pytest.raises(ColabBridgeError, match="returned nothing"):
         await DriveModelManager().sync_from_drive()
+
+
+async def test_download_uses_a_vm_that_already_has_drive(
+    temp_db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A new VM would make Google ask for approval again."""
+
+    async def job(*_: Any, **__: Any) -> dict[str, Any]:
+        return {"bytes": 2}
+
+    bridge = FakeBridge([_session("collabchat-gpu")])
+    _patch_downloads(monkeypatch, bridge, job)
+    manager = DriveModelManager()
+    started = await manager.start_download_to_drive(DriveDownloadRequest(repo_id="a/b"))
+    await asyncio.gather(*manager._download_tasks.values())
+    done = await temp_db.get_download_job(started.id)
+    assert done is not None and done.session_name == "collabchat-gpu"
+    assert bridge.events == []
+
+
+async def test_image_model_on_drive_is_one_entry_and_only_when_complete(
+    temp_db: Database, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    async def local_vm(_name: str, code: str, **_: Any) -> tuple[str, str, bool]:
+        run = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+        return run.stdout, run.stderr, run.returncode == 0
+
+    async def paths() -> tuple[str, str]:
+        return str(tmp_path), str(tmp_path)
+
+    whole, partial = (
+        m.model_copy(update={"parts": [p.model_copy(update={"size_bytes": 3}) for p in m.parts]})
+        for m in dm_mod.IMAGE_MODELS[:2]
+    )
+    for model in (whole, partial):
+        for part in model.parts if model is whole else model.parts[:2]:
+            file = tmp_path / f"image--{model.id}" / part.filename
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(b"abc")
+    (tmp_path / "a--b").mkdir()
+    (tmp_path / "a--b" / "chat-Q4_K_M.gguf").write_bytes(b"abc")
+
+    bridge = FakeBridge([_session("collabchat-a")])
+    monkeypatch.setattr(bridge, "execute_code", local_vm, raising=False)
+    monkeypatch.setattr(bridge, "is_any_drive_mounted", lambda: True, raising=False)
+    monkeypatch.setattr(dm_mod, "colab_bridge", bridge)
+    monkeypatch.setattr(dm_mod, "IMAGE_MODELS", (whole, partial))
+    monkeypatch.setattr(DriveModelManager, "_drive_paths", staticmethod(paths))
+    found = (await DriveModelManager().sync_from_drive()).models
+    assert {(m.name, m.repo_id, m.engine_hint, m.size_bytes) for m in found} == {
+        (whole.name, f"image:{whole.id}", "sd.cpp", 9),
+        ("chat-Q4_K_M", "a/b", "llama.cpp", 3),
+    }
 
 
 # --- Compute units -----------------------------------------------------

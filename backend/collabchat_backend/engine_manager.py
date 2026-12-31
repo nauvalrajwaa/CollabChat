@@ -16,6 +16,11 @@ from collabchat_backend.colab_bridge import ColabBridgeError, colab_bridge
 from collabchat_backend.config import settings
 from collabchat_backend.db import db
 from collabchat_backend.event_bus import event_bus, utc_now_iso
+from collabchat_backend.image_models import (
+    FOLDER_PREFIX,
+    build_sd_server_command,
+    get_image_model,
+)
 from collabchat_backend.llama_release import get_cuda_builds
 from collabchat_backend.remote_jobs import (
     PROCESS_HELPERS,
@@ -24,15 +29,20 @@ from collabchat_backend.remote_jobs import (
     llama_install_script,
     parse_last_json,
     run_remote_job,
+    sd_install_script,
     stage_script,
+    start_process,
     tail_code,
     vllm_install_script,
 )
 from collabchat_backend.schemas import (
     EngineStatus,
+    EngineType,
     GpuTelemetry,
     IdlePolicyRequest,
+    ImageModel,
     LoadModelRequest,
+    MediaKind,
 )
 from collabchat_backend.ssh_tunnel import SshTunnelManager
 
@@ -40,9 +50,12 @@ logger = logging.getLogger(__name__)
 
 _LLAMA_BIN_DIR = "/content/bin/llama-cpp"
 _LLAMA_LIBRARY_PATH = f"{_LLAMA_BIN_DIR}:/usr/lib64-nvidia:/usr/local/cuda/lib64"
+_SD_BIN_DIR = "/content/bin/stable-diffusion"
+_SD_LIBRARY_PATH = f"{_SD_BIN_DIR}:/usr/lib64-nvidia:/usr/local/cuda/lib64"
 _VM_MODELS_DIR = "/content/models"
 _ENGINE_LOG = "/tmp/collabchat_engine.log"
 _ENGINE_PID = "/tmp/collabchat_engine.pid"
+_ACTIVE_DOWNLOADS = ("queued", "provisioning", "mounting_drive", "downloading", "finalizing")
 # States in which the kernel is unavailable, so sampling the VM would only queue up behind it.
 _KERNEL_BUSY_STATES = ("provisioning", "mounting_drive")
 
@@ -144,6 +157,41 @@ def build_vllm_server_command(
     return cmd
 
 
+def llama_inputs(modalities: dict[str, Any]) -> list[MediaKind]:
+    """Media accepted by a llama-server, from the `modalities` it reports."""
+    names: dict[str, MediaKind] = {"vision": "image", "audio": "audio", "video": "video"}
+    return [kind for name, kind in names.items() if modalities.get(name)]
+
+
+def config_inputs(config: dict[str, Any]) -> list[MediaKind]:
+    """Media accepted by a transformers model (served by vLLM), from its config.json."""
+    found: list[MediaKind] = []
+    # Omni models keep these in a nested section.
+    config = config.get("thinker_config") or config
+    if config.get("vision_config"):
+        found.append("image")
+    if config.get("audio_config"):
+        found.append("audio")
+    if config.get("vision_config") and any(
+        config.get(key) is not None for key in ("video_token_id", "video_token_index")
+    ):
+        found.append("video")
+    return found
+
+
+def _config_code(model: str) -> str:
+    """Kernel code that prints the config.json of a model folder or Hugging Face repository."""
+    return f"""
+import json, os
+cc_path = os.path.join({model!r}, "config.json")
+if not os.path.exists(cc_path):
+    from huggingface_hub import hf_hub_download
+    cc_path = hf_hub_download({model!r}, "config.json")
+with open(cc_path) as cc_f:
+    print(json.dumps(json.load(cc_f)))
+"""
+
+
 class EngineManager:
     """Manages Colab VM allocation, model staging, engine launch, SSH tunnel, and idle watchdog."""
 
@@ -234,17 +282,23 @@ class EngineManager:
                 "watchdog",
                 f"Idle for {self.status.idle_timeout_min} min. Unloading to save compute units.",
             )
-            await self.unload_model(stop_vm=self.status.stop_vm_on_idle)
+            downloading = self.status.session_name in await self._download_sessions()
+            await self.unload_model(stop_vm=self.status.stop_vm_on_idle and not downloading)
         elif self.status.state == "idle" and self.status.stop_vm_on_idle:
             for name in await self._idle_app_sessions():
                 event_bus.add_log("warn", "watchdog", f"Stopping unused VM '{name}'.")
                 await colab_bridge.stop_session(name)
 
+    @staticmethod
+    async def _download_sessions() -> set[str]:
+        """VMs that a download to Drive is using."""
+        jobs = await db.list_download_jobs(50)
+        return {j.session_name for j in jobs if j.status in _ACTIVE_DOWNLOADS}
+
     async def _idle_app_sessions(self) -> list[str]:
         """VMs this app created that no download is using; never the user's own notebooks."""
         listed = await colab_bridge.list_sessions()
-        active = ("queued", "provisioning", "mounting_drive", "downloading", "finalizing")
-        busy = {j.session_name for j in await db.list_download_jobs(50) if j.status in active}
+        busy = await self._download_sessions()
         prefix = f"{settings.default_session_prefix}-"
         return [
             s.name
@@ -276,6 +330,8 @@ class EngineManager:
             file_name = posixpath.basename(req.model_path or req.hf_filename or "")
             model_name = re.sub(r"(-\d{5}-of-\d{5})?\.gguf$", "", file_name)
         model_id = req.drive_model_id or req.hf_repo_id or model_name
+        if image_model := get_image_model(req.hf_repo_id or ""):
+            model_name = image_model.name
         if req.drive_model_id:
             record = await db.get_drive_model(req.drive_model_id)
             if record is not None:
@@ -357,6 +413,7 @@ class EngineManager:
             )
             self.status.model_path = resolved_model_path
 
+            image_model = None
             # Bootstrap engine runtime
             if req.engine == "llama.cpp":
                 await self._bootstrap_llama_cpp(session_name)
@@ -379,6 +436,19 @@ class EngineManager:
                     "CUDA_CACHE_PATH": "/content/.cuda-cache",
                     "CUDA_CACHE_MAXSIZE": str(4 * 1024**3),
                 }
+            elif req.engine == "sd.cpp":
+                image_model = self._requested_image_model(
+                    req, drive_model.repo_id if drive_model else None
+                )
+                await self._bootstrap_sd_cpp(session_name)
+                cmd = build_sd_server_command(
+                    image_model,
+                    resolved_model_path,
+                    binary_path=posixpath.join(_SD_BIN_DIR, "sd-server"),
+                    host="127.0.0.1",
+                    port=settings.remote_engine_port,
+                )
+                engine_env = {"LD_LIBRARY_PATH": _SD_LIBRARY_PATH}
             else:
                 await self._bootstrap_vllm(session_name)
                 reasoning_parser = None
@@ -406,7 +476,7 @@ class EngineManager:
 
             # Start background log tailer & wait for remote server health
             self._log_tail_task = asyncio.create_task(self._tail_remote_logs(session_name))
-            await self._wait_remote_health(session_name, timeout_sec=900.0)
+            await self._wait_remote_health(session_name, req.engine, timeout_sec=900.0)
 
             self._set_state("starting", "Connecting to this Mac")
             tunnel_ok = await self.tunnel.start(
@@ -429,9 +499,14 @@ class EngineManager:
                     "SSH tunnel opened, but inference server did not answer on /v1/models."
                 )
 
-            if req.engine == "llama.cpp":
+            if req.engine != "vllm":
                 self._set_state("starting", "Warming up the GPU")
-                await self._warm_up(self.tunnel.local_port)
+                await self._warm_up(self.tunnel.local_port, req.engine)
+            if image_model:
+                self.status.creates_images = True
+                self.status.inputs = ["image"] if image_model.can_edit else []
+            else:
+                await self._detect_inputs(session_name, req.engine, resolved_model_path)
 
             self.status.tunnel_connected = True
             self.status.tunnel_local_port = self.tunnel.local_port
@@ -454,6 +529,31 @@ class EngineManager:
             self._set_state("error", "Model load failed", error=str(exc))
             # Starts the idle countdown for a VM that is up but has no working engine.
             self.touch_activity()
+
+    @staticmethod
+    def _requested_image_model(req: LoadModelRequest, drive_repo_id: str | None) -> ImageModel:
+        model = get_image_model(req.hf_repo_id or drive_repo_id or "")
+        if model is None:
+            raise ColabBridgeError("This image model is not known to CollabChat.")
+        return model
+
+    async def _detect_inputs(self, session_name: str, engine: EngineType, model_path: str) -> None:
+        """Find out which media the engine accepts, so that the UI offers only those."""
+        try:
+            if engine == "llama.cpp":
+                async with httpx.AsyncClient(timeout=15.0) as client:
+                    resp = await client.get(f"http://127.0.0.1:{self.tunnel.local_port}/props")
+                    resp.raise_for_status()
+                found = resp.json().get("modalities") or {}
+                self.status.inputs = llama_inputs(found)
+            else:
+                stdout, _, ok = await colab_bridge.execute_code(
+                    session_name, _config_code(model_path), timeout=60.0
+                )
+                self.status.inputs = config_inputs((parse_last_json(stdout) if ok else None) or {})
+        except (httpx.HTTPError, ValueError) as exc:
+            # Text still works, so this is not a failed load.
+            event_bus.add_log("warn", "engine", f"Could not read what the model accepts: {exc!r}")
 
     async def _ensure_session(self, req: LoadModelRequest) -> str:
         listed = await colab_bridge.list_sessions()
@@ -501,20 +601,20 @@ class EngineManager:
 
             hf_token = await db.get_hf_token()
             wanted = [f for f in (req.hf_filename, req.hf_mmproj_filename) if f]
+            sources = [(req.hf_repo_id, wanted)]
+            folder = f"{_VM_MODELS_DIR}/{req.hf_repo_id.replace('/', '--')}"
+            if req.engine == "sd.cpp":
+                image_model = self._requested_image_model(req, None)
+                sources = [(p.repo_id, [p.filename]) for p in image_model.parts]
+                folder = f"{_VM_MODELS_DIR}/{FOLDER_PREFIX}{image_model.id}"
             result = await run_remote_job(
                 session_name,
-                download_script(
-                    req.hf_repo_id,
-                    wanted,
-                    f"{_VM_MODELS_DIR}/{req.hf_repo_id.replace('/', '--')}",
-                ),
+                download_script(sources, folder),
                 self._on_job_progress,
                 env={"HF_TOKEN": hf_token} if hf_token else None,
             )
             if req.hf_mmproj_filename:
-                mmproj_path = posixpath.join(
-                    f"{_VM_MODELS_DIR}/{req.hf_repo_id.replace('/', '--')}", req.hf_mmproj_filename
-                )
+                mmproj_path = posixpath.join(folder, req.hf_mmproj_filename)
             return str(result["path"]), mmproj_path
 
         if not source_path:
@@ -552,6 +652,14 @@ class EngineManager:
             "info", "llama.cpp", f"Engine {result.get('source')}: {result.get('devices')}"
         )
 
+    async def _bootstrap_sd_cpp(self, session_name: str) -> None:
+        self._set_state("staging", "Preparing the image engine")
+        await run_remote_job(
+            session_name,
+            sd_install_script(bin_dir=_SD_BIN_DIR, ld_library_path=_SD_LIBRARY_PATH),
+            self._on_job_progress,
+        )
+
     async def _bootstrap_vllm(self, session_name: str) -> None:
         self._set_state("staging", "Preparing the inference engine")
         await run_remote_job(session_name, vllm_install_script(), self._on_job_progress)
@@ -560,9 +668,7 @@ class EngineManager:
         self, session_name: str, env: dict[str, str], cmd: list[str]
     ) -> None:
         code = launch_code(cmd, log_path=_ENGINE_LOG, pid_path=_ENGINE_PID, env=env)
-        stdout, stderr, ok = await colab_bridge.execute_code(session_name, code, timeout=60.0)
-        if not ok:
-            raise ColabBridgeError(f"Failed launching remote inference server: {stderr}")
+        stdout = await start_process(session_name, code)
         event_bus.add_log("info", "engine", f"Remote process started ({stdout.strip()})")
 
     async def _tail_remote_logs(self, session_name: str) -> None:
@@ -593,15 +699,18 @@ class EngineManager:
                     return
             await asyncio.sleep(3.0 if self.status.state == "starting" else 10.0)
 
-    async def _wait_remote_health(self, session_name: str, timeout_sec: float = 300.0) -> None:
+    async def _wait_remote_health(
+        self, session_name: str, engine: EngineType, timeout_sec: float = 300.0
+    ) -> None:
         deadline = time.monotonic() + timeout_sec
+        # /v1/models answers before the weights are in; /health does not, but sd-server has none.
+        paths = ("/v1/models",) if engine == "sd.cpp" else ("/health", "/v1/models")
         health_code = f"""{PROCESS_HELPERS}
 import json, urllib.request
 cc_pid = cc_read_pid({_ENGINE_PID!r})
 cc_ok = False
 try:
-    # /v1/models answers before the weights are in; llama.cpp's /health does not.
-    for cc_path in ("/health", "/v1/models"):
+    for cc_path in {paths!r}:
         with urllib.request.urlopen(f"http://127.0.0.1:{settings.remote_engine_port}{{cc_path}}", timeout=3) as r:
             cc_ok = r.status == 200
         if not cc_ok:
@@ -626,8 +735,10 @@ print(json.dumps({{"alive": bool(cc_pid and cc_alive(cc_pid)), "healthy": cc_ok,
             await asyncio.sleep(2.5)
         raise ColabBridgeError(f"The engine was not ready after {int(timeout_sec)}s.")
 
-    async def _warm_up(self, port: int, timeout_sec: float = 300.0) -> None:
-        """Generate a few tokens, so that the user's first message is not the slow one.
+    async def _warm_up(
+        self, port: int, engine: EngineType = "llama.cpp", timeout_sec: float = 300.0
+    ) -> None:
+        """Generate a few tokens or a small image, so that the user's first message is not the slow one.
 
         On older GPUs such as the T4 the driver compiles llama.cpp's kernels on first use,
         which takes over a minute.
@@ -636,9 +747,13 @@ print(json.dumps({{"alive": bool(cc_pid and cc_alive(cc_pid)), "healthy": cc_ok,
             "messages": [{"role": "user", "content": "Count from one to fifty. " * 20}],
             "max_tokens": 32,
         }
+        path = "/v1/chat/completions"
+        if engine == "sd.cpp":
+            # sd-server also loads its weights with the first image.
+            path, body = "/v1/images/generations", {"prompt": "a dot", "n": 1, "size": "256x256"}
         try:
             async with httpx.AsyncClient(timeout=timeout_sec) as client:
-                resp = await client.post(f"http://127.0.0.1:{port}/v1/chat/completions", json=body)
+                resp = await client.post(f"http://127.0.0.1:{port}{path}", json=body)
                 resp.raise_for_status()
         except httpx.HTTPError as exc:
             # The model may still answer real messages, so this is not a failed load.

@@ -33,6 +33,10 @@ class Settings(BaseSettings):
         return self.data_dir / "collabchat.sqlite3"
 
     @property
+    def attachments_dir(self) -> Path:
+        return self.data_dir / "attachments"
+
+    @property
     def drive_models_full_path(self) -> str:
         return f"{self.drive_mount_path.rstrip('/')}/{self.drive_models_subpath.lstrip('/')}"
 

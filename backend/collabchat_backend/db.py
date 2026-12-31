@@ -17,6 +17,7 @@ from collabchat_backend.gpu_catalog import build_fit_matrix
 from collabchat_backend.schemas import (
     ApiRequestLog,
     AppSettingsModel,
+    Attachment,
     ChatMessage,
     ConversationDetail,
     ConversationSummary,
@@ -25,6 +26,7 @@ from collabchat_backend.schemas import (
     DriveModelRecord,
     InferenceParams,
     MessageMetrics,
+    Provider,
     UpdateAppSettingsRequest,
     UpdateConversationRequest,
 )
@@ -82,6 +84,29 @@ class Database:
 
                 CREATE INDEX IF NOT EXISTS idx_messages_conv_created
                     ON messages(conversation_id, created_at);
+
+                -- `sent` marks files that were part of a message, so that one whose message is
+                -- gone (message_id NULL) can be told from one still waiting in the composer.
+                CREATE TABLE IF NOT EXISTS attachments (
+                    id TEXT PRIMARY KEY,
+                    message_id TEXT REFERENCES messages(id) ON DELETE SET NULL,
+                    sent INTEGER NOT NULL DEFAULT 0,
+                    name TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    mime TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL,
+                    stored_name TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_attachments_message
+                    ON attachments(message_id);
+
+                CREATE TABLE IF NOT EXISTS providers (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    base_url TEXT NOT NULL
+                );
 
                 CREATE TABLE IF NOT EXISTS drive_models (
                     id TEXT PRIMARY KEY,
@@ -142,11 +167,11 @@ class Database:
                 );
                 """
             )
-            # Nothing is downloading at startup, so such rows are left over from an earlier run.
             # Databases from before this column existed.
             columns = await conn.execute_fetchall("PRAGMA table_info(download_jobs)")
             if "mmproj_filename" not in {row[1] for row in columns}:
                 await conn.execute("ALTER TABLE download_jobs ADD COLUMN mmproj_filename TEXT")
+            # Nothing is downloading at startup, so such rows are left over from an earlier run.
             await conn.execute(
                 """
                 UPDATE download_jobs
@@ -182,7 +207,13 @@ class Database:
         )
 
     @staticmethod
-    def _row_to_message(row: aiosqlite.Row) -> ChatMessage:
+    def _row_to_attachment(row: aiosqlite.Row) -> Attachment:
+        return Attachment(**{key: row[key] for key in Attachment.model_fields})
+
+    @staticmethod
+    def _row_to_message(
+        row: aiosqlite.Row, attachments: list[Attachment] | None = None
+    ) -> ChatMessage:
         metrics = (
             MessageMetrics.model_validate_json(row["metrics_json"]) if row["metrics_json"] else None
         )
@@ -193,6 +224,7 @@ class Database:
             content=row["content"],
             reasoning=row["reasoning"],
             metrics=metrics,
+            attachments=attachments or [],
             created_at=row["created_at"],
         )
 
@@ -259,7 +291,17 @@ class Database:
                 (chat_id,),
             )
             msg_rows = await msg_cursor.fetchall()
-            messages = [self._row_to_message(row) for row in msg_rows]
+            files_cursor = await conn.execute(
+                """
+                SELECT a.* FROM attachments a JOIN messages m ON m.id = a.message_id
+                WHERE m.conversation_id = ? ORDER BY a.rowid
+                """,
+                (chat_id,),
+            )
+            files: dict[str, list[Attachment]] = {}
+            for row in await files_cursor.fetchall():
+                files.setdefault(row["message_id"], []).append(self._row_to_attachment(row))
+            messages = [self._row_to_message(row, files.get(row["id"])) for row in msg_rows]
             summary = self._row_to_summary(conv_row, message_count=len(messages))
             return ConversationDetail(**summary.model_dump(), messages=messages)
 
@@ -310,6 +352,7 @@ class Database:
         content: str,
         reasoning: str | None = None,
         metrics: MessageMetrics | None = None,
+        attachments: list[Attachment] | None = None,
     ) -> ChatMessage:
         msg_id = uuid.uuid4().hex[:16]
         now = _utc_now_iso()
@@ -321,6 +364,10 @@ class Database:
                 VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (msg_id, conversation_id, role, content, reasoning, metrics_json, now),
+            )
+            await conn.executemany(
+                "UPDATE attachments SET message_id = ?, sent = 1 WHERE id = ?",
+                [(msg_id, a.id) for a in attachments or []],
             )
             await conn.execute(
                 "UPDATE conversations SET updated_at = ? WHERE id = ?",
@@ -334,6 +381,7 @@ class Database:
             content=content,
             reasoning=reasoning,
             metrics=metrics,
+            attachments=attachments or [],
             created_at=now,
         )
 
@@ -362,6 +410,58 @@ class Database:
             )
             await conn.commit()
             return True
+
+    # ------------------------------------------------------------------
+    # Attachments & Providers
+    # ------------------------------------------------------------------
+
+    async def add_attachment(self, attachment: Attachment) -> None:
+        async with self._connect() as conn:
+            await conn.execute(
+                """
+                INSERT INTO attachments (id, name, kind, mime, size_bytes, stored_name)
+                VALUES (:id, :name, :kind, :mime, :size_bytes, :stored_name)
+                """,
+                attachment.model_dump(),
+            )
+            await conn.commit()
+
+    async def get_attachments(self, ids: list[str]) -> list[Attachment]:
+        """Return the attachments in the order of `ids`, leaving out unknown ones."""
+        async with self._connect() as conn:
+            marks = ",".join("?" * len(ids))
+            cursor = await conn.execute(f"SELECT * FROM attachments WHERE id IN ({marks})", ids)
+            found = {row["id"]: self._row_to_attachment(row) for row in await cursor.fetchall()}
+        return [found[i] for i in ids if i in found]
+
+    async def take_unused_attachments(self, include_unsent: bool = False) -> list[Attachment]:
+        """Forget attachments whose message is gone and return them, so their files can go too."""
+        where = "message_id IS NULL" + ("" if include_unsent else " AND sent = 1")
+        async with self._connect() as conn:
+            cursor = await conn.execute(f"DELETE FROM attachments WHERE {where} RETURNING *")
+            rows = await cursor.fetchall()
+            await conn.commit()
+            return [self._row_to_attachment(row) for row in rows]
+
+    async def list_providers(self) -> list[Provider]:
+        async with self._connect() as conn:
+            cursor = await conn.execute("SELECT * FROM providers ORDER BY name COLLATE NOCASE")
+            return [Provider(**dict(row)) for row in await cursor.fetchall()]
+
+    async def add_provider(self, provider: Provider) -> None:
+        async with self._connect() as conn:
+            await conn.execute(
+                "INSERT INTO providers (id, name, kind, base_url)"
+                " VALUES (:id, :name, :kind, :base_url)",
+                provider.model_dump(),
+            )
+            await conn.commit()
+
+    async def delete_provider(self, provider_id: str) -> bool:
+        async with self._connect() as conn:
+            cursor = await conn.execute("DELETE FROM providers WHERE id = ?", (provider_id,))
+            await conn.commit()
+            return cursor.rowcount > 0
 
     # ------------------------------------------------------------------
     # Drive Models Cache

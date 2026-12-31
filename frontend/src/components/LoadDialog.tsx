@@ -32,6 +32,8 @@ interface LoadDialogProps {
   usage: UsageInfo | null;
   settings: AppSettingsModel | null;
   runningGpus: string[];
+  /** Shown above the choices, to switch to online models. */
+  tabs?: React.ReactNode;
   onClose: () => void;
   onBrowse: () => void;
   onLoad: (req: LoadModelRequest) => Promise<boolean>;
@@ -58,6 +60,7 @@ export const LoadDialog: React.FC<LoadDialogProps> = ({
   usage,
   settings,
   runningGpus,
+  tabs,
   onClose,
   onBrowse,
   onLoad,
@@ -69,6 +72,7 @@ export const LoadDialog: React.FC<LoadDialogProps> = ({
   const sizeBytes = hub?.sizeBytes ?? model?.size_bytes ?? 0;
   const sizeGb = sizeBytes / 1e9;
   const engine: EngineType = hub?.engine ?? model?.engine_hint ?? "llama.cpp";
+  const makesImages = engine === "sd.cpp";
 
   const [chosenGpu, setChosenGpu] = useState<GpuTier | null>(null);
   const gpu = chosenGpu ?? pickGpu(gpus, sizeGb, preferred);
@@ -121,7 +125,8 @@ export const LoadDialog: React.FC<LoadDialogProps> = ({
 
   if (!hub && drive.length === 0) {
     return (
-      <Modal title="Load a model" onClose={onClose}>
+      <Modal title="Choose a model" onClose={onClose} width="max-w-xl">
+        {tabs}
         <Empty title="No models in your Drive yet">
           <p className="text-dim">
             Find a model in Discover. You can save it to Google Drive, or run it once without saving.
@@ -136,7 +141,7 @@ export const LoadDialog: React.FC<LoadDialogProps> = ({
 
   return (
     <Modal
-      title="Load a model"
+      title={hub ? "Load a model" : "Choose a model"}
       onClose={onClose}
       width="max-w-xl"
       footer={
@@ -159,11 +164,12 @@ export const LoadDialog: React.FC<LoadDialogProps> = ({
       }
     >
       <div className="space-y-5">
+        {!hub && tabs}
         {hub ? (
           <div className="rounded-lg border border-line bg-card px-4 py-3">
             <div className="font-medium">{hub.label}</div>
             <p className="text-dim">
-              {formatBytes(hub.sizeBytes)} from {hub.repoId}, not saved to your Drive.
+              {formatBytes(hub.sizeBytes)} from {makesImages ? "Hugging Face" : hub.repoId}, not saved to your Drive.
             </p>
           </div>
         ) : (
@@ -182,7 +188,7 @@ export const LoadDialog: React.FC<LoadDialogProps> = ({
               >
                 <span className="truncate">{m.name}</span>
                 <span className="shrink-0 text-xs tabular-nums opacity-80">
-                  {m.quantization} · {formatBytes(m.size_bytes)}
+                  {m.engine_hint === "sd.cpp" ? "Creates images" : m.quantization} · {formatBytes(m.size_bytes)}
                 </span>
               </button>
             ))}
@@ -217,20 +223,22 @@ export const LoadDialog: React.FC<LoadDialogProps> = ({
         </div>
 
         <div className="divide-y divide-line rounded-lg border border-line bg-card">
-          <Row label="Context length" help="How much conversation the model can see. Longer needs more memory.">
-            <Select
-              aria-label="Context length"
-              value={context}
-              onChange={(e) => setContext(Number(e.target.value))}
-              className="!w-36"
-            >
-              {contextSteps.map((c) => (
-                <option key={c} value={c}>
-                  {c.toLocaleString("en")} tokens
-                </option>
-              ))}
-            </Select>
-          </Row>
+          {!makesImages && (
+            <Row label="Context length" help="How much conversation the model can see. Longer needs more memory.">
+              <Select
+                aria-label="Context length"
+                value={context}
+                onChange={(e) => setContext(Number(e.target.value))}
+                className="!w-36"
+              >
+                {contextSteps.map((c) => (
+                  <option key={c} value={c}>
+                    {c.toLocaleString("en")} tokens
+                  </option>
+                ))}
+              </Select>
+            </Row>
+          )}
           <button
             type="button"
             aria-expanded={advanced}
@@ -259,7 +267,7 @@ export const LoadDialog: React.FC<LoadDialogProps> = ({
                   <Toggle label="High-RAM VM" checked={highMem} onChange={setHighMem} />
                 </Row>
               )}
-              {engine === "llama.cpp" ? (
+              {engine === "llama.cpp" && (
                 <>
                   <Row label="Layers on the GPU" help="Leave empty to put all of them on the GPU.">
                     <Input
@@ -287,7 +295,8 @@ export const LoadDialog: React.FC<LoadDialogProps> = ({
                     <Toggle label="Flash attention" checked={flash} onChange={setFlash} />
                   </Row>
                 </>
-              ) : (
+              )}
+              {engine === "vllm" && (
                 <Row label="GPU memory share" help="How much of the GPU vLLM may reserve, from 0.1 to 0.99.">
                   <Input
                     aria-label="GPU memory share"

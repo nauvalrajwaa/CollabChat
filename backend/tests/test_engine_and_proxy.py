@@ -11,10 +11,13 @@ from collabchat_backend.db import db
 from collabchat_backend.engine_manager import (
     build_llama_server_command,
     build_vllm_server_command,
+    config_inputs,
     engine_manager,
     explain_engine_log,
+    llama_inputs,
 )
 from collabchat_backend.hf_hub import aggregate_gguf_files
+from collabchat_backend.image_models import build_sd_server_command, get_image_model
 from collabchat_backend.main import app
 from collabchat_backend.openai_proxy import ThinkStreamBuffer, extract_think_stream_chunk
 
@@ -193,3 +196,21 @@ def test_engine_error_names_the_cause_without_the_backtrace() -> None:
     expected = "CUDA error: the provided PTX was compiled with an unsupported toolchain."
     assert explain_engine_log(log) == expected
     assert explain_engine_log("starting\nKilled\n") == "starting\nKilled"
+
+
+def test_accepted_media_are_read_from_the_engine_or_config() -> None:
+    assert llama_inputs({"vision": True, "audio": False, "video": True}) == ["image", "video"]
+    assert config_inputs({"model_type": "qwen3"}) == []
+    assert config_inputs({"vision_config": {"x": 1}, "video_token_id": 5}) == ["image", "video"]
+    omni = {"thinker_config": {"vision_config": {"x": 1}, "audio_config": {"x": 1}}}
+    assert config_inputs(omni) == ["image", "audio"]
+
+
+def test_image_server_gets_every_file_of_the_model() -> None:
+    model = get_image_model("image:flux2-klein-4b")
+    assert model is not None and get_image_model("flux2-klein-4b") is None
+    cmd = build_sd_server_command(model, "/m", binary_path="/b/sd-server", host="h", port=1)
+    assert cmd[:5] == ["/b/sd-server", "--listen-ip", "h", "--listen-port", "1"]
+    assert cmd[cmd.index("--vae") + 1] == "/m/split_files/vae/flux2-vae.safetensors"
+    assert cmd[cmd.index("--steps") + 1] == "4"
+    assert model.size_bytes == sum(p.size_bytes for p in model.parts) > 7e9
