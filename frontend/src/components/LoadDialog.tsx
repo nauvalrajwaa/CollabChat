@@ -7,11 +7,21 @@ import type {
   GpuSpec,
   GpuTier,
   LoadModelRequest,
+  PlanPurpose,
   StorageMode,
   UsageInfo,
 } from "../types/api";
 import { estimateFit, FIT_LABEL, formatBytes } from "../lib/format";
-import { Badge, Button, Empty, Input, Modal, Row, Select, Toggle } from "./ui";
+import {
+  contextChoices,
+  formatContext,
+  longestContext,
+  memoryNeedGb,
+  pickFor,
+  PURPOSES,
+  useModelPlan,
+} from "../lib/plan";
+import { Badge, Button, Empty, Input, Modal, Row, Segmented, Select, Toggle } from "./ui";
 
 /** A Hugging Face model to run without saving it to Drive first. */
 export interface HubPick {
@@ -21,7 +31,8 @@ export interface HubPick {
   label: string;
   sizeBytes: number;
   engine: EngineType;
-  maxContext: number | null;
+  /** What the dialog recommends a setup for. */
+  purpose?: PlanPurpose;
 }
 
 interface LoadDialogProps {
@@ -39,12 +50,12 @@ interface LoadDialogProps {
   onLoad: (req: LoadModelRequest) => Promise<boolean>;
 }
 
-const CONTEXT_STEPS = [2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144];
+const DEFAULT_CONTEXT = 8192;
 
-/** The preferred GPU if the model fits on it, else the cheapest one that does. */
+/** Goes by size alone: the preferred GPU if the model fits on it, else the cheapest that does. */
 function pickGpu(gpus: GpuSpec[], sizeGb: number, preferred: GpuTier): GpuTier {
   const fits = gpus
-    .filter((g) => ["full_gpu", "tight_fit"].includes(estimateFit(sizeGb, g.vram_gb, 8192).fit))
+    .filter((g) => ["full_gpu", "tight_fit"].includes(estimateFit(sizeGb, g.vram_gb, DEFAULT_CONTEXT).fit))
     .sort((a, b) => a.est_cu_per_hour - b.est_cu_per_hour);
   if (fits.length === 0) {
     return gpus.reduce((a, b) => (b.vram_gb > a.vram_gb ? b : a), gpus[0])?.id ?? preferred;
@@ -74,11 +85,21 @@ export const LoadDialog: React.FC<LoadDialogProps> = ({
   const engine: EngineType = hub?.engine ?? model?.engine_hint ?? "llama.cpp";
   const makesImages = engine === "sd.cpp";
 
-  const [chosenGpu, setChosenGpu] = useState<GpuTier | null>(null);
-  const gpu = chosenGpu ?? pickGpu(gpus, sizeGb, preferred);
-  const spec = gpus.find((g) => g.id === gpu);
+  const [purpose, setPurpose] = useState<PlanPurpose>(hub?.purpose ?? "chat");
+  const planQuery = useMemo(() => {
+    if (makesImages) return null;
+    if (hub) return { repo_id: hub.repoId, filename: hub.filename, media: hub.mmprojFilename !== null };
+    return driveId ? { drive_model_id: driveId } : null;
+  }, [makesImages, hub, driveId]);
+  const { plan, failed } = useModelPlan(planQuery);
+  const planning = planQuery !== null && plan === null && !failed;
+  const option = plan?.options[0] ?? null;
+  const pick = pickFor(plan, purpose);
 
-  const [context, setContext] = useState(8192);
+  const [chosenGpu, setChosenGpu] = useState<GpuTier | null>(null);
+  const gpu = chosenGpu ?? pick?.gpu ?? pickGpu(gpus, sizeGb, preferred);
+  const spec = gpus.find((g) => g.id === gpu);
+  const [chosenContext, setChosenContext] = useState<number | null>(null);
   const [advanced, setAdvanced] = useState(false);
   const [storage, setStorage] = useState<StorageMode>(settings?.default_storage_mode ?? "stage_nvme");
   const [kvQuant, setKvQuant] = useState("q8_0");
@@ -88,9 +109,19 @@ export const LoadDialog: React.FC<LoadDialogProps> = ({
   const [memUtil, setMemUtil] = useState("0.90");
   const [busy, setBusy] = useState(false);
 
+  const longest = option ? longestContext(option, gpu, kvQuant) : 0;
+  const modelLimit = plan?.max_context ?? null;
+  const contextSteps = contextChoices(
+    // Without a plan, or on a GPU that is too small, any length may be tried.
+    longest || Math.min(modelLimit ?? 131072, 131072),
+    modelLimit
+  );
+  const wanted = chosenContext ?? pick?.context_length ?? DEFAULT_CONTEXT;
+  // Another GPU or cache precision may allow less than what was chosen before.
+  const context = contextSteps.filter((c) => c <= wanted).pop() ?? contextSteps[0] ?? DEFAULT_CONTEXT;
   const estimate = estimateFit(sizeGb, spec?.vram_gb ?? 0, context, kvQuant);
-  const fit = FIT_LABEL[estimate.fit];
-  const contextSteps = CONTEXT_STEPS.filter((c) => c <= (hub?.maxContext ?? 262144));
+  const speed = option?.gpus[gpu]?.tok_per_sec;
+  const isRecommended = pick !== null && gpu === pick.gpu && context === pick.context_length;
   const layers = gpuLayers.trim() === "" ? -1 : Number(gpuLayers);
   const util = Number(memUtil);
   const valid =
@@ -157,7 +188,7 @@ export const LoadDialog: React.FC<LoadDialogProps> = ({
                 }.`}
           </p>
           <Button onClick={onClose}>Cancel</Button>
-          <Button kind="primary" busy={busy} disabled={!valid} onClick={() => void submit()}>
+          <Button kind="primary" busy={busy} disabled={!valid || planning} onClick={() => void submit()}>
             Load model
           </Button>
         </>
@@ -183,6 +214,7 @@ export const LoadDialog: React.FC<LoadDialogProps> = ({
                 onClick={() => {
                   setDriveId(m.id);
                   setChosenGpu(null);
+                  setChosenContext(null);
                 }}
                 className={`flex w-full items-center justify-between gap-4 rounded-md px-3 py-1.5 text-left ${m.id === driveId ? "bg-accent text-on-accent" : "hover:bg-hover"}`}
               >
@@ -195,11 +227,43 @@ export const LoadDialog: React.FC<LoadDialogProps> = ({
           </div>
         )}
 
+        {!makesImages && (
+          <div>
+            <div className="mb-2 flex items-center justify-between gap-4">
+              <span className="font-medium">Recommended for</span>
+              <Segmented
+                label="Recommended for"
+                value={purpose}
+                options={PURPOSES}
+                onChange={(next) => {
+                  setPurpose(next);
+                  setChosenGpu(null);
+                  setChosenContext(null);
+                }}
+              />
+            </div>
+            <p className="text-xs text-dim">
+              {PURPOSES.find((p) => p.value === purpose)?.hint}.
+              {pick && !pick.meets_target && " No GPU reaches that with this model, so this is the closest."}
+              {plan?.max_context && ` This model was made for up to ${formatContext(plan.max_context)}.`}
+              {plan?.supports_tools === false &&
+                purpose === "agents" &&
+                " It was not trained to call tools, so agents will work poorly with it."}
+            </p>
+          </div>
+        )}
+
         <div>
-          <div className="mb-2 font-medium">GPU</div>
+          <div className="mb-2 flex items-baseline justify-between">
+            <span className="font-medium">GPU</span>
+            {isRecommended && <span className="text-xs text-link">Recommended setup</span>}
+          </div>
           <div role="radiogroup" aria-label="GPU" className="grid grid-cols-5 gap-2">
             {gpus.map((g) => {
-              const f = FIT_LABEL[estimateFit(sizeGb, g.vram_gb, context, kvQuant).fit];
+              const reach = option ? longestContext(option, g.id, kvQuant) : 0;
+              const rough = estimateFit(sizeGb, g.vram_gb, DEFAULT_CONTEXT, kvQuant).fit;
+              // The size rule only tells how far off a model is that does not fit.
+              const f = FIT_LABEL[option && !reach && rough !== "too_large" ? "partial_offload" : rough];
               return (
                 <button
                   key={g.id}
@@ -212,23 +276,39 @@ export const LoadDialog: React.FC<LoadDialogProps> = ({
                 >
                   <div className="font-medium">{g.id}</div>
                   <div className="text-xs text-dim">{Math.round(g.vram_gb)} GB</div>
-                  <Badge tone={f.tone}>{f.text}</Badge>
+                  {reach > 0 ? (
+                    <Badge tone="ok">{formatContext(reach)} context</Badge>
+                  ) : (
+                    <Badge tone={planning ? "neutral" : f.tone}>{planning ? "Checking" : f.text}</Badge>
+                  )}
                 </button>
               );
             })}
           </div>
           <p className="mt-2 text-xs text-dim">
-            {fit.hint}: needs about {estimate.vramGb.toFixed(1)} GB of {spec?.vram_gb.toFixed(0)} GB.
+            {longest > 0 && option
+              ? `Needs about ${memoryNeedGb(option, context, kvQuant).toFixed(1)} of ${spec?.vram_gb.toFixed(0)} GB. Writes roughly ${speed} tokens a second.`
+              : planning
+                ? "Working out what fits."
+                : `${FIT_LABEL[option && estimate.fit !== "too_large" ? "partial_offload" : estimate.fit].hint}.`}
+            {plan && !plan.exact && " Estimated from the file size, because the model's details could not be read."}
           </p>
         </div>
 
         <div className="divide-y divide-line rounded-lg border border-line bg-card">
           {!makesImages && (
-            <Row label="Context length" help="How much conversation the model can see. Longer needs more memory.">
+            <Row
+              label="Context length"
+              help={
+                longest > 0
+                  ? `How much the model can see at once. Up to ${formatContext(longest)} fits on this ${gpu}.`
+                  : "How much the model can see at once. Longer needs more memory."
+              }
+            >
               <Select
                 aria-label="Context length"
                 value={context}
-                onChange={(e) => setContext(Number(e.target.value))}
+                onChange={(e) => setChosenContext(Number(e.target.value))}
                 className="!w-36"
               >
                 {contextSteps.map((c) => (

@@ -8,15 +8,28 @@ Aplikasi macOS untuk menjalankan LLM di GPU Google Colab milik Anda (T4, L4, G4,
 - **Lampiran**: gambar, audio, video, dan dokumen (PDF, Word, teks). App hanya mengirim jenis yang bisa dibaca model yang aktif, dan memberi tahu bila tidak bisa.
 - **Membuat gambar**: FLUX.2 klein (juga mengedit gambar) dan Z-Image Turbo, di GPU Colab. Buka Discover, lalu Image creation.
 - **Model online**: pakai API key sendiri dari OpenAI, Anthropic, Google Gemini, OpenRouter, Groq, Mistral, DeepSeek, xAI, Together AI, atau server lain yang kompatibel. Key disimpan di Keychain macOS.
-- **Discover**: cari model di Hugging Face (termasuk Unsloth), lihat versi mana yang muat di GPU pilihan, lalu simpan ke Drive atau jalankan langsung.
+- **Agents**: Claude Desktop, Antigravity, Claude Code, dan app MCP lain bisa memakai GPU Colab lewat CollabChat, dengan persetujuan Anda di app.
+- **Discover**: cari model di Hugging Face (termasuk Unsloth). Untuk chat, agent, atau dokumen panjang, app menyarankan versi, GPU, dan context yang paling hemat, serta menampilkan context terpanjang yang muat di tiap GPU.
 - **Models**: model di `My Drive/CollabChat/models`. Unduhan memakai VM CPU murah yang berhenti sendiri setelah Drive selesai menyimpan.
 - **GPUs**: VM yang menyala, pemakaian VRAM, sisa compute unit, dan perkiraan jam per GPU.
 - **Hemat compute unit**: model dilepas dan VM dihentikan otomatis saat menganggur (bawaan 45 menit). Saat keluar, app menanyakan nasib VM yang masih menyala.
 - **Settings**: status login Google, akses Drive, kunci SSH, dan masa berlaku tiap akses. Login dan persetujuan Drive dilakukan dari app, tanpa terminal.
-- **Developer**: API yang kompatibel dengan OpenAI di `http://127.0.0.1:1234/v1`, untuk Cursor, Cline, Continue, atau SDK `openai`.
+- **Developer**: API yang kompatibel dengan OpenAI di `http://127.0.0.1:1234/v1` (Cursor, Cline, Continue, SDK `openai`), dan format Anthropic di `/v1/messages` (Claude Code).
 - **Tiga mesin**: `llama.cpp` untuk GGUF, `vLLM` untuk safetensors, `stable-diffusion.cpp` untuk gambar.
 
-VM T4 baru butuh sekitar 4 menit sampai model siap, karena driver-nya mengompilasi kode GPU dulu. Model berikutnya di VM yang sama lebih cepat.
+VM T4 baru butuh sekitar 4 sampai 6 menit sampai model siap, karena driver-nya mengompilasi kode GPU dulu. Di VM yang sama, model yang sudah ada siap lagi dalam kurang dari satu menit.
+
+## AI agent
+
+Buka **Agents**, klik **Connect** di sebelah Claude Desktop atau Antigravity, lalu mulai ulang app itu. Untuk Claude Code dan app lain tersedia perintah atau konfigurasi untuk disalin.
+
+Agent bisa menyalakan dan menghentikan VM, menjalankan Python atau perintah terminal di VM, menyalin berkas, menghubungkan Drive, mencari dan memuat model, serta bertanya ke model itu. Setiap permintaan yang memakai compute unit atau mengubah sesuatu muncul sebagai dialog di CollabChat: **Allow**, **Allow until I quit**, atau **Deny**. Izin permanen diatur per jenis di layar Agents.
+
+Persetujuan ini berlaku untuk agent yang masuk lewat CollabChat. Agent yang punya terminal sendiri di Mac ini tetap bisa menjalankan perintah `colab` langsung.
+
+**Terminal, tool, dan skill.** Model hanya meminta sebuah tool; aplikasi agent yang menjalankannya. Pilih model bertanda "Calls tools" dengan setelan **Agents** (context 64K), lalu hubungkan ke app agent lewat alamat di layar Agents. Chat di dalam CollabChat sendiri tidak menjalankan tool.
+
+**VM baru selalu kosong.** App memasang mesinnya lagi secara otomatis di setiap VM baru. Selama VM itu masih menyala, mesin dan model yang sudah ada dipakai ulang.
 
 ## Token & Access Expiration Reference (`google-colab-cli` v0.8.1)
 

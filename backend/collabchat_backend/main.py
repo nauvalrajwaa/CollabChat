@@ -8,7 +8,7 @@ import json
 import logging
 import os
 import signal
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -20,6 +20,8 @@ from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
 from collabchat_backend import __version__, attachments
+from collabchat_backend.agent_api import router as agent_router
+from collabchat_backend.agents import agent_desk
 from collabchat_backend.chat import add_user_message, answer
 from collabchat_backend.colab_bridge import ColabBridgeError, colab_bridge
 from collabchat_backend.config import settings
@@ -30,6 +32,7 @@ from collabchat_backend.event_bus import event_bus
 from collabchat_backend.gpu_catalog import GPU_CATALOG
 from collabchat_backend.hf_hub import hf_hub
 from collabchat_backend.image_models import IMAGE_MODELS
+from collabchat_backend.model_plan import model_planner, plan_summary
 from collabchat_backend.openai_proxy import create_openai_router, openai_server
 from collabchat_backend.providers import PRESETS, ProviderError, providers
 from collabchat_backend.schemas import (
@@ -58,6 +61,7 @@ from collabchat_backend.schemas import (
     IdlePolicyRequest,
     ImageModel,
     LoadModelRequest,
+    ModelPlan,
     MountDriveRequest,
     MountDriveResponse,
     OAuthCompleteRequest,
@@ -94,6 +98,21 @@ async def _exit_with_parent(parent_pid: int | None, poll_sec: float = 2.0) -> No
     os.kill(os.getpid(), signal.SIGTERM)
 
 
+@contextlib.contextmanager
+def _published_address() -> Iterator[None]:
+    """Tell agents' bridges how to reach this process, for as long as it runs."""
+    file = settings.address_file
+    own = json.dumps({"url": f"http://{settings.host}:{settings.port}", "pid": os.getpid()})
+    file.write_text(own, encoding="utf-8")
+    try:
+        yield
+    finally:
+        # Another copy of the app may have replaced it in the meantime.
+        with contextlib.suppress(OSError):
+            if file.read_text(encoding="utf-8") == own:
+                file.unlink()
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     """Initialize SQLite DB, bind event loop, start idle watchdog and optional OpenAI server."""
@@ -109,9 +128,11 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
     parent_watch = asyncio.create_task(_exit_with_parent(settings.parent_pid))
     try:
-        yield
+        with _published_address():
+            yield
     finally:
         parent_watch.cancel()
+        await agent_desk.cancel_all()
         await openai_server.stop()
         await engine_manager.stop_watchdog()
         # A half-finished load or download would leave a VM that nothing watches any more.
@@ -154,6 +175,7 @@ async def _colab_error(_request: Request, exc: ColabBridgeError) -> JSONResponse
 
 
 app.include_router(create_openai_router())
+app.include_router(agent_router)
 
 
 def _sse_format(event_name: str, payload: dict[str, Any]) -> str:
@@ -419,6 +441,36 @@ async def hub_repo_detail(repo_id: str) -> HubRepoDetail:
         ) from exc
     except Exception as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.get("/api/plan", response_model=ModelPlan)
+async def model_plan(
+    repo_id: str | None = None,
+    filename: str | None = None,
+    drive_model_id: str | None = None,
+    media: bool = True,
+) -> ModelPlan:
+    """Longest context and recommended setups of a Hugging Face or Drive model."""
+    if drive_model_id:
+        record = await db.get_drive_model(drive_model_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail="This model is not in your library.")
+        return await model_planner.for_drive(record)
+    if not repo_id:
+        raise HTTPException(status_code=400, detail="Name a model.")
+    try:
+        return await model_planner.for_repo(repo_id, filename=filename, media=media)
+    except httpx.HTTPStatusError as exc:
+        status = exc.response.status_code
+        raise HTTPException(status_code=status, detail=f"Hugging Face answered {status}.") from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail="Hugging Face did not answer.") from exc
+
+
+@app.get("/api/plan/summary")
+async def model_plan_summary(repo_id: str) -> dict[str, Any]:
+    """The same in short, for agents."""
+    return plan_summary(await model_plan(repo_id=repo_id))
 
 
 # ----------------------------------------------------------------------

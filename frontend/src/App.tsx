@@ -11,10 +11,12 @@ import {
 import { useActiveModel } from "./lib/activeModel";
 import { isActiveDownload, isLoading, useAppState } from "./lib/useAppState";
 import { NavRail, StatusBar, TitleBar, type View } from "./components/Shell";
+import { AgentApproval } from "./components/AgentApproval";
 import { DriveConsentModal } from "./components/DriveConsentModal";
 import { LoadDialog, type HubPick } from "./components/LoadDialog";
 import { OnlineModels } from "./components/OnlineModels";
 import { Button, FeedbackProvider, Segmented, useFeedback } from "./components/ui";
+import { AgentsView } from "./views/AgentsView";
 import { ChatView } from "./views/ChatView";
 import { DeveloperView } from "./views/DeveloperView";
 import { DiscoverView } from "./views/DiscoverView";
@@ -37,6 +39,11 @@ const Workspace: React.FC = () => {
   const [place, setPlace] = useState<ModelPlace>("colab");
   const [ejecting, setEjecting] = useState(false);
   const [stopping, setStopping] = useState(false);
+  // Requests the user closed without an answer; they stay in the Agents view.
+  const [postponed, setPostponed] = useState<string[]>([]);
+  // Oldest first, because agents wait in that order.
+  const waiting = app.agentCalls.filter((c) => c.status === "waiting_approval").reverse();
+  const asked = waiting.filter((c) => !postponed.includes(c.id));
 
   // The saved theme arrives after first paint, so start from the last one used.
   const theme = app.settings?.theme ?? localStorage.getItem(THEME_KEY) ?? "dark";
@@ -156,6 +163,7 @@ const Workspace: React.FC = () => {
         <NavRail
           view={view}
           onChange={setView}
+          agentsWaiting={waiting.length > 0}
           activeDownloads={app.downloads.filter(isActiveDownload).length}
           needsAttention={app.auth !== null && app.auth.overall_status !== "ready"}
         />
@@ -190,6 +198,12 @@ const Workspace: React.FC = () => {
             />
           )}
           {view === "runtime" && <RuntimeView app={app} />}
+          {view === "agents" && (
+            <AgentsView
+              app={app}
+              onReview={(call) => setPostponed((prev) => prev.filter((id) => id !== call.id))}
+            />
+          )}
           {view === "settings" && <SettingsView app={app} />}
         </main>
       </div>
@@ -242,6 +256,15 @@ const Workspace: React.FC = () => {
             }
             return load(req);
           }}
+        />
+      )}
+      {asked.length > 0 && (
+        <AgentApproval
+          key={asked[0].id}
+          call={asked[0]}
+          others={asked.length - 1}
+          onDecided={() => void app.refreshAgentCalls()}
+          onLater={() => setPostponed((prev) => [...prev, asked[0].id])}
         />
       )}
       {app.consent && (

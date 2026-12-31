@@ -1,5 +1,12 @@
 # PROGRESS.md — CollabChat
 
+## 2026-12-31 - Agent lewat MCP, rekomendasi context, uji tool call
+- Baru: server MCP milik app (12 tool) dengan dialog persetujuan, layar Agents (Claude Desktop, Antigravity, Claude Code), dan rekomendasi per tujuan yang dihitung dari header GGUF/config.
+- Uji nyata di T4 (0,39 unit, 0 VM tersisa): muat model, terminal, Python, salin berkas, dan stop VM lewat MCP. Claude Code dengan Qwen3.5-9B lokal memakai skill, Bash, dan Write dalam 46 detik.
+- Waktu: VM T4 baru ±6 menit (pasang mesin 37 detik, sisanya unduh dan kompilasi GPU); muat ulang di VM yang sama 32-42 detik.
+- Kalibrasi: Qwen3.5-9B Q6 256K dihitung 13,7 GiB, nyata 13,2; Gemma 4 E4B 128K 10,4 vs 7,3. Kecepatan diturunkan (17-20 token/detik nyata, semula ditaksir 26).
+- Bug dari uji nyata: semua streaming lewat `:1234` gagal sejak `3418d36`; pesan `system` di tengah percakapan ditolak template Qwen; event `agent_call` tidak sampai ke UI. 111 pytest dan 5 tes Electron lulus.
+
 ## 2026-12-31 - Lampiran, pembuatan gambar, model online, uji Drive
 - Uji Drive nyata lulus: simpan Qwen3-0.6B, muat dari Drive di T4 (152 token/detik), hapus. Ternyata Google meminta persetujuan untuk tiap VM baru; app kini mendeteksinya sendiri dan mengutamakan VM yang sudah punya akses.
 - Baru: lampiran (gambar, audio, video, dokumen), mesin `stable-diffusion.cpp` (FLUX.2 klein, Z-Image Turbo), provider dengan API key di Keychain (format OpenAI dan Anthropic).

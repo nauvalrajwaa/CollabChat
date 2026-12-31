@@ -1035,7 +1035,8 @@ class ColabBridge:
             f"{host_clean}/notebooks/empty.ipynb?dbu={dbu_value}#datalabBackendUrl={fragment_value}"
         )
 
-    def _get_fresh_session_sync(self, session_name: str) -> SessionState:
+    def fresh_session(self, session_name: str) -> SessionState:
+        """Connection details of a VM with a valid token. Blocks, so call it from a thread."""
         creds, err = self._load_credentials_non_interactive()
         if creds is None:
             raise ColabBridgeError(err or "Google OAuth2 sign-in required.")
@@ -1056,7 +1057,7 @@ class ColabBridge:
         self._ensure_cli_available()
 
         def _exec() -> tuple[str, str, bool]:
-            s = self._get_fresh_session_sync(session_name)
+            s = self.fresh_session(session_name)
             runtime = ColabRuntime(
                 s.url,
                 s.token,
@@ -1117,7 +1118,7 @@ class ColabBridge:
 
         def _worker() -> None:
             try:
-                s = self._get_fresh_session_sync(session_name)
+                s = self.fresh_session(session_name)
                 creds, err = self._load_credentials_non_interactive()
                 if creds is None:
                     raise ColabBridgeError(err or "Missing OAuth2 credentials.")

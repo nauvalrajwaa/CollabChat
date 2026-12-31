@@ -12,12 +12,13 @@ import contextlib
 import json
 import time
 import uuid
-from collections.abc import Awaitable, Callable
-from typing import Any
+from collections.abc import AsyncIterator, Awaitable, Callable
+from typing import Any, Literal
 
 from collabchat_backend.colab_bridge import ColabBridgeError, colab_bridge
 
 JOB_DIR = "/tmp/collabchat_jobs"
+WORK_DIR = "/content"
 _MAX_FAILED_POLLS = 8
 _START_ATTEMPTS = 3
 
@@ -81,7 +82,8 @@ class Meter:
         dt = now - self.prev_t
         if dt < 1.0 and not force:
             return
-        speed = max(0.0, (done - self.prev) / 1048576 / max(dt, 0.001))
+        # Too short to measure, as with files that were there already.
+        speed = max(0.0, (done - self.prev) / 1048576 / dt) if dt >= 0.5 else 0.0
         frac = min(1.0, done / self.total) if self.total else 0.0
         emit("progress", phase=self.phase, done=done, total=self.total,
              pct=round(self.base + self.span * frac, 1), speed_mbps=round(speed, 1))
@@ -637,30 +639,11 @@ async def run_remote_job(
     try:
         await start_process(session_name, setup + launch)
 
-        offset, failed_polls = 0, 0
-        last_output = time.monotonic()
         noise: list[str] = []
-        while True:
-            await asyncio.sleep(poll_sec)
-            try:
-                stdout, stderr, ok = await colab_bridge.execute_code(
-                    session_name, tail_code(paths["log"], paths["pid"], offset), timeout=30.0
-                )
-            except ColabBridgeError:
-                raise  # signed out, or the VM is gone
-            except Exception as exc:
-                stdout, stderr, ok = "", str(exc), False
-            info = parse_last_json(stdout) if ok else None
-            if info is None:
-                failed_polls += 1
-                if failed_polls >= _MAX_FAILED_POLLS:
-                    raise ColabBridgeError(f"Lost contact with the VM: {stderr[-400:]}")
-                continue
-            failed_polls = 0
-            if info["offset"] > offset:
-                offset = info["offset"]
-                last_output = time.monotonic()
-            for line in info["text"].splitlines():
+        async for text in follow_log(
+            session_name, paths["log"], paths["pid"], poll_sec, stall_timeout_sec
+        ):
+            for line in text.splitlines():
                 event = parse_last_json(line) if line.startswith("{") else None
                 kind = event.get("type") if event else None
                 if kind == "done":
@@ -671,14 +654,95 @@ async def run_remote_job(
                     await on_progress(event)
                 elif line.strip():
                     noise = [*noise[-20:], line]
-            if not info["alive"]:
-                raise ColabBridgeError("The job on the VM stopped early:\n" + "\n".join(noise))
-            if time.monotonic() - last_output > stall_timeout_sec:
-                raise ColabBridgeError("The job on the VM stopped making progress.")
+        raise ColabBridgeError("The job on the VM stopped early:\n" + "\n".join(noise))
     finally:
-        # Also covers cancellation; shield so the kill survives the task being torn down.
-        cleanup = f"{PROCESS_HELPERS}\ncc_kill({paths['pid']!r}, grace=2.0)\n" + "\n".join(
-            f"try: os.unlink({base + ext!r})\nexcept OSError: pass" for ext in (".py", ".log")
+        await _end_job(session_name, base, (".py", ".log"))
+
+
+async def follow_log(
+    session_name: str, log_path: str, pid_path: str, poll_sec: float, stall_timeout_sec: float
+) -> AsyncIterator[str]:
+    """Yield what a detached process writes, until it has ended and everything was read."""
+    offset, failed_polls = 0, 0
+    last_output = time.monotonic()
+    while True:
+        await asyncio.sleep(poll_sec)
+        try:
+            stdout, stderr, ok = await colab_bridge.execute_code(
+                session_name, tail_code(log_path, pid_path, offset), timeout=30.0
+            )
+        except ColabBridgeError:
+            raise  # signed out, or the VM is gone
+        except Exception as exc:
+            stdout, stderr, ok = "", str(exc), False
+        info = parse_last_json(stdout) if ok else None
+        if info is None:
+            failed_polls += 1
+            if failed_polls >= _MAX_FAILED_POLLS:
+                raise ColabBridgeError(f"Lost contact with the VM: {stderr[-400:]}")
+            continue
+        failed_polls = 0
+        if info["offset"] > offset:
+            offset = info["offset"]
+            last_output = time.monotonic()
+            yield info["text"]
+        elif not info["alive"]:
+            return
+        if time.monotonic() - last_output > stall_timeout_sec:
+            raise ColabBridgeError("The job on the VM stopped making progress.")
+
+
+async def _end_job(session_name: str, base: str, extensions: tuple[str, ...]) -> None:
+    """Kill the job's process group and remove its files; also runs when the caller is cancelled."""
+    cleanup = f"{PROCESS_HELPERS}\ncc_kill({base + '.pid'!r}, grace=2.0)\n" + "\n".join(
+        f"try: os.unlink({base + ext!r})\nexcept OSError: pass" for ext in extensions
+    )
+    with contextlib.suppress(Exception):
+        await asyncio.shield(colab_bridge.execute_code(session_name, cleanup, timeout=20.0))
+
+
+async def run_user_code(
+    session_name: str,
+    code: str,
+    language: Literal["python", "bash"],
+    on_output: Callable[[str], None],
+    *,
+    timeout_sec: float,
+    poll_sec: float = 1.0,
+) -> int:
+    """Run code as its own process in WORK_DIR, pass on its output, and return its exit code.
+
+    A process of its own leaves the notebook kernel free, which the app needs for everything else.
+    """
+    base = f"{JOB_DIR}/{uuid.uuid4().hex[:12]}"
+    program = "python3 -u" if language == "python" else "bash"
+    setup = (
+        "import os, pathlib\n"
+        f"os.makedirs({JOB_DIR!r}, mode=0o700, exist_ok=True)\n"
+        f"pathlib.Path({base + '.src'!r}).write_text({code!r})\n"
+    )
+    launch = launch_code(
+        ["bash", "-c", f"cd {WORK_DIR} && {program} {base}.src; echo $? > {base}.exit"],
+        log_path=f"{base}.log",
+        pid_path=f"{base}.pid",
+    )
+    try:
+        await start_process(session_name, setup + launch)
+        async with asyncio.timeout(timeout_sec):
+            # Silence is normal for long calculations, so only the time limit ends them.
+            async for text in follow_log(
+                session_name, f"{base}.log", f"{base}.pid", poll_sec, timeout_sec
+            ):
+                on_output(text)
+        stdout, stderr, ok = await colab_bridge.execute_code(
+            session_name, f"print(open({base + '.exit'!r}).read())", timeout=30.0
         )
-        with contextlib.suppress(Exception):
-            await asyncio.shield(colab_bridge.execute_code(session_name, cleanup, timeout=20.0))
+        if not ok:
+            raise ColabBridgeError(f"The program ended without an exit code: {stderr[-300:]}")
+        return int(stdout.strip())
+    except TimeoutError as exc:
+        raise ColabBridgeError(
+            f"Stopped after {timeout_sec / 60:.0f} minutes, the time limit for this run."
+        ) from exc
+    finally:
+        await _end_job(session_name, base, (".src", ".log", ".exit"))

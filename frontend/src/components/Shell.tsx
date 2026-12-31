@@ -1,5 +1,6 @@
 import React from "react";
 import {
+  Bot,
   ChevronDown,
   Cpu,
   FolderHeart,
@@ -15,7 +16,7 @@ import type { ActiveModel } from "../lib/activeModel";
 import { formatVram } from "../lib/format";
 import { Badge, Button, Dot, IconButton } from "./ui";
 
-export type View = "chat" | "developer" | "models" | "discover" | "runtime" | "settings";
+export type View = "chat" | "developer" | "models" | "discover" | "runtime" | "agents" | "settings";
 
 const NAV: { id: View; label: string; icon: typeof Cpu }[] = [
   { id: "chat", label: "Chat", icon: MessageSquare },
@@ -23,6 +24,7 @@ const NAV: { id: View; label: string; icon: typeof Cpu }[] = [
   { id: "models", label: "Models", icon: FolderHeart },
   { id: "discover", label: "Discover", icon: Search },
   { id: "runtime", label: "GPUs", icon: Cpu },
+  { id: "agents", label: "Agents", icon: Bot },
 ];
 
 export const TitleBar: React.FC<{
@@ -91,8 +93,9 @@ export const NavRail: React.FC<{
   view: View;
   onChange: (view: View) => void;
   activeDownloads: number;
+  agentsWaiting: boolean;
   needsAttention: boolean;
-}> = ({ view, onChange, activeDownloads, needsAttention }) => {
+}> = ({ view, onChange, activeDownloads, agentsWaiting, needsAttention }) => {
   const item = (id: View, label: string, Icon: typeof Cpu, mark: React.ReactNode) => (
     <button
       key={id}
@@ -106,16 +109,13 @@ export const NavRail: React.FC<{
       {mark && <span className="absolute right-2 top-1.5">{mark}</span>}
     </button>
   );
+  const marks: Partial<Record<View, React.ReactNode>> = {
+    models: activeDownloads > 0 && <Dot tone="accent" pulse />,
+    agents: agentsWaiting && <Dot tone="warn" />,
+  };
   return (
     <nav className="flex w-[72px] shrink-0 flex-col items-center gap-1 border-r border-line bg-sidebar py-2.5">
-      {NAV.map((n) =>
-        item(
-          n.id,
-          n.label,
-          n.icon,
-          n.id === "models" && activeDownloads > 0 ? <Dot tone="accent" pulse /> : null
-        )
-      )}
+      {NAV.map((n) => item(n.id, n.label, n.icon, marks[n.id]))}
       <div className="flex-1" />
       {item("settings", "Settings", Settings, needsAttention ? <Dot tone="warn" /> : null)}
     </nav>

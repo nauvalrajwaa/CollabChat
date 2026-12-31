@@ -206,7 +206,7 @@ export const SettingsView: React.FC<{ app: AppState }> = ({ app }) => {
         <ProvidersSection app={app} />
 
         <Section title="Models">
-          <Row label="Preferred GPU" help="Used when the model fits. Otherwise CollabChat suggests one that does.">
+          <Row label="Preferred GPU" help="Shown first in Discover. When you load a model, CollabChat suggests the cheapest one that does the job.">
             <Select
               aria-label="Preferred GPU"
               value={settings?.default_gpu ?? "L4"}

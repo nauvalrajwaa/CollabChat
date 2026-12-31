@@ -1,4 +1,9 @@
 import type {
+  AgentCall,
+  AgentClient,
+  AgentDecision,
+  AgentPermissions,
+  AgentSetup,
   ApiRequestLog,
   AppSettingsModel,
   Attachment,
@@ -22,6 +27,7 @@ import type {
   InferenceParams,
   LoadModelRequest,
   MessageMetrics,
+  ModelPlan,
   MountDriveResponse,
   OAuthStartResponse,
   OpenAIServerStatus,
@@ -90,70 +96,35 @@ export function getHealth(): Promise<HealthResponse> {
   return requestJson<HealthResponse>("/api/health");
 }
 
-export interface StreamEvent {
-  type: string;
-  data: unknown;
-}
-
+/** Subscribes to exactly the events that have a handler, and reconnects when the stream drops. */
 export function connectEventStream(
-  onEvent: (event: StreamEvent) => void,
-  onConnectionChange?: (connected: boolean) => void
+  handlers: Record<string, (data: unknown) => void>,
+  onConnectionChange: (connected: boolean) => void
 ): () => void {
   let closed = false;
   let source: EventSource | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
-  const eventTypes = [
-    "engine_status",
-    "engine_log",
-    "drive_consent_required",
-    "drive_consent_resolved",
-    "drive_consent_updated",
-    "drive_models_updated",
-    "download_progress",
-    "usage_updated",
-    "sessions_updated",
-    "openai_server",
-    "api_request_log",
-    "log",
-    "api_request",
-    "ping",
-  ];
-
   const connect = () => {
     if (closed) return;
-    const url = `${API_BASE}/api/events`;
-    source = new EventSource(url);
+    source = new EventSource(`${API_BASE}/api/events`);
+    source.onopen = () => onConnectionChange(true);
 
-    source.onopen = () => {
-      onConnectionChange?.(true);
-    };
-
-    source.onmessage = (ev) => {
-      try {
-        const parsed = JSON.parse(ev.data) as { type?: string; data?: unknown };
-        onEvent({
-          type: parsed.type ?? "message",
-          data: parsed.data ?? parsed,
-        });
-      } catch {
-        onEvent({ type: "message", data: ev.data });
-      }
-    };
-
-    for (const type of eventTypes) {
+    for (const [type, handle] of Object.entries(handlers)) {
       source.addEventListener(type, (ev) => {
-        const msg = ev as MessageEvent<string>;
+        let data: unknown;
         try {
-          onEvent({ type, data: JSON.parse(msg.data) });
-        } catch {
-          onEvent({ type, data: msg.data });
+          data = JSON.parse((ev as MessageEvent<string>).data);
+        } catch (err) {
+          console.error(`Unreadable ${type} event:`, err);
+          return;
         }
+        if (data) handle(data);
       });
     }
 
     source.onerror = () => {
-      onConnectionChange?.(false);
+      onConnectionChange(false);
       source?.close();
       source = null;
       if (!closed) {
@@ -370,6 +341,46 @@ export function getHubRepoDetail(repoId: string): Promise<HubRepoDetail> {
 
 export function getImageModels(): Promise<ImageModel[]> {
   return requestJson<ImageModel[]>("/api/hub/image-models");
+}
+
+/** A Hugging Face repository, or one file of it, or a model saved in Drive. */
+export type PlanQuery =
+  | { repo_id: string; filename?: string | null; media: boolean }
+  | { drive_model_id: string };
+
+export function getModelPlan(query: PlanQuery): Promise<ModelPlan> {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(query)) {
+    if (value !== null && value !== undefined) params.set(key, String(value));
+  }
+  return requestJson<ModelPlan>(`/api/plan?${params}`);
+}
+
+// ---------- AI agents ----------
+
+export function getAgentCalls(): Promise<AgentCall[]> {
+  return requestJson<AgentCall[]>("/api/agents/calls");
+}
+
+export function decideAgentCall(id: string, decision: AgentDecision): Promise<AgentCall> {
+  return requestJson<AgentCall>(`/api/agents/calls/${id}/decision`, {
+    method: "POST",
+    body: JSON.stringify({ decision }),
+  });
+}
+
+export function cancelAgentCall(id: string): Promise<AgentCall> {
+  return requestJson<AgentCall>(`/api/agents/calls/${id}/cancel`, { method: "POST" });
+}
+
+export function getAgentSetup(): Promise<AgentSetup> {
+  return requestJson<AgentSetup>("/api/agents/setup");
+}
+
+export function setAgentClient(id: string, connected: boolean): Promise<AgentClient> {
+  return requestJson<AgentClient>(`/api/agents/clients/${id}`, {
+    method: connected ? "PUT" : "DELETE",
+  });
 }
 
 // ---------- Google Drive Model Manager ----------
@@ -740,6 +751,7 @@ export function updateSettings(payload: {
   openai_auto_start?: boolean;
   hf_token?: string;
   theme?: "dark" | "light";
+  agent_permissions?: AgentPermissions;
 }): Promise<AppSettingsModel> {
   return requestJson<AppSettingsModel>("/api/settings", {
     method: "PATCH",

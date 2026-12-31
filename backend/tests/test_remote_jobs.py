@@ -322,3 +322,30 @@ def test_image_engine_install_restores_links_and_checks_the_file(tmp_path: Path)
     assert (bin_dir / "lib.so.1").read_text() == "library"
     archive.unlink()
     assert install(build)["type"] == "done"  # already there, so nothing is downloaded
+
+
+async def test_user_code_streams_output_and_returns_its_exit_code(
+    vm: LocalVm, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(remote_jobs, "WORK_DIR", str(tmp_path))
+    seen: list[str] = []
+    code = "echo \"it's $((1+1))\"; pwd; printf 'no newline'; exit 7"
+    result = await remote_jobs.run_user_code(
+        "s", code, "bash", seen.append, timeout_sec=20, poll_sec=0.05
+    )
+    assert result == 7
+    assert "".join(seen).splitlines() == ["it's 2", str(tmp_path.resolve()), "no newline"]
+    assert list((tmp_path / "jobs").iterdir()) == []
+
+
+async def test_user_code_is_stopped_at_its_time_limit(
+    vm: LocalVm, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(remote_jobs, "WORK_DIR", str(tmp_path))
+    code = "echo $$ > pid; sleep 60"
+    with pytest.raises(ColabBridgeError, match="time limit"):
+        await remote_jobs.run_user_code(
+            "s", code, "bash", lambda _t: None, timeout_sec=1.5, poll_sec=0.05
+        )
+    pid = (tmp_path / "pid").read_text().strip()
+    assert subprocess.run(["ps", "-p", pid], capture_output=True).returncode == 1

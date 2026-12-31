@@ -22,6 +22,7 @@ from collabchat_backend.image_models import (
     get_image_model,
 )
 from collabchat_backend.llama_release import get_cuda_builds
+from collabchat_backend.model_plan import vllm_tool_parser
 from collabchat_backend.remote_jobs import (
     PROCESS_HELPERS,
     download_script,
@@ -123,7 +124,7 @@ def build_vllm_server_command(
     gpu_memory_utilization: float = 0.90,
     max_model_len: int = 8192,
     quantization: str | None = None,
-    enable_auto_tool_choice: bool = False,
+    tool_call_parser: str | None = None,
     reasoning_parser: str | None = None,
     served_model_name: str | None = None,
     extra_args: list[str] | None = None,
@@ -146,8 +147,8 @@ def build_vllm_server_command(
     ]
     if quantization:
         cmd.extend(["--quantization", quantization])
-    if enable_auto_tool_choice:
-        cmd.append("--enable-auto-tool-choice")
+    if tool_call_parser:
+        cmd.extend(["--enable-auto-tool-choice", "--tool-call-parser", tool_call_parser])
     if reasoning_parser:
         cmd.extend(["--reasoning-parser", reasoning_parser])
     if served_model_name:
@@ -465,6 +466,9 @@ class EngineManager:
                     max_model_len=req.max_model_len,
                     quantization=req.quantization,
                     reasoning_parser=reasoning_parser,
+                    tool_call_parser=vllm_tool_parser(
+                        f"{req.hf_repo_id or ''} {self.status.model_name or ''}"
+                    ),
                     served_model_name=self.status.model_name,
                     extra_args=req.extra_args,
                 )

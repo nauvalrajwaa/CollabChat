@@ -73,7 +73,7 @@ def test_build_vllm_server_command_flags() -> None:
         gpu_memory_utilization=0.92,
         max_model_len=16384,
         quantization="fp8",
-        enable_auto_tool_choice=True,
+        tool_call_parser="hermes",
         reasoning_parser="deepseek_r1",
         served_model_name="qwen3-fp8",
     )

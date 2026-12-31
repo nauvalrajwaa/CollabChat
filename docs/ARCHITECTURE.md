@@ -54,7 +54,29 @@ Audited directly from `colab_cli/auth.py`, `colab_cli/common.py`, `colab_cli/com
 - `providers.py` keeps API keys in the Keychain (service `CollabChat`). They are never in the database or logs, and the UI cannot read them back. A key is only sent over https, except to addresses on the local network.
 - When a provider rejects an optional setting such as `temperature`, the request is repeated without it.
 
-## 5. macOS App
+## 5. AI Agents
+
+```
+Claude Desktop / Antigravity / Claude Code
+   │ MCP over stdio
+mcp_server.py (one process per agent, no Colab access of its own)
+   │ HTTP to the address in ~/.collabchat/address.json
+agent_api.py → agent_actions.py (checks and describes the request) → agents.py (asks the user, runs it)
+```
+
+- The bridge opens CollabChat when it is not running. It runs from the Python inside the app, so agents need no setup of their own.
+- A call returns after at most 45 seconds. When the user or the VM needs longer, it returns a `call_id` and the agent continues with `wait_for_result`. Unanswered requests expire after 10 minutes.
+- `agent_clients.py` adds one entry to the other app's MCP settings and leaves everything else in that file as it was.
+- Approval covers what comes in through this bridge. It cannot stop an agent that has its own terminal on this Mac from using the `colab` command.
+- The local server also answers in Anthropic's format (`/v1/messages`), so Claude Code can run on the loaded model.
+
+## 6. Recommendations
+
+- `model_shape.py` reads the GGUF header or `config.json` with a range request: layers, attention heads, sliding windows, shared and recurrent layers.
+- `model_plan.py` turns that into memory per token of context, and from there the longest context for each version, GPU and cache precision.
+- A recommendation is the cheapest GPU that reaches the context of the purpose (chat 16K, agents 64K, documents 128K) at a usable speed, with the best version that fits there.
+
+## 7. macOS App
 
 - `scripts/build-mac.sh` copies a standalone Python 3.13, installs the locked runtime dependencies, compiles them, and packs everything into `CollabChat.app`. The signature is ad-hoc.
 - The UI is served from `app://collabchat` with a strict Content-Security-Policy. The sidecar rejects requests from any other web origin.

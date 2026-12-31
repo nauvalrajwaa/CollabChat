@@ -1,8 +1,17 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { Download, ExternalLink, Play } from "lucide-react";
-import type { GpuTier, HubModelSummary, HubRepoDetail, ImageModel } from "../types/api";
+import type {
+  GpuTier,
+  HubModelSummary,
+  HubRepoDetail,
+  ImageModel,
+  ModelPlan,
+  PlanPick,
+  PlanPurpose,
+} from "../types/api";
 import { downloadToDrive, getHubRepoDetail, getImageModels, searchHubModels, type HubFilter } from "../lib/api";
 import { errorText, estimateFit, FIT_LABEL, formatBytes, formatNumber, openExternal } from "../lib/format";
+import { formatContext, longestContext, pickFor, PURPOSES, useModelPlan } from "../lib/plan";
 import { isActiveDownload, type AppState } from "../lib/useAppState";
 import type { HubPick } from "../components/LoadDialog";
 import {
@@ -51,15 +60,49 @@ function choicesOf(detail: HubRepoDetail): Choice[] {
     : [];
 }
 
-/** The best quality that still fits: the largest file rated "Fits" on this GPU. */
-function recommended(choices: Choice[], vramGb: number): Choice | null {
-  const fitting = choices.filter(
-    (c) => c.sizeBytes > 0 && estimateFit(c.sizeBytes / 1e9, vramGb, 8192).fit === "full_gpu"
+/** What to load for a purpose, and why: the shortest way from a model to a good setup. */
+const Recommendation: React.FC<{
+  /** Null while it is being worked out. */
+  plan: ModelPlan | null;
+  purpose: PlanPurpose;
+  onPurpose: (next: PlanPurpose) => void;
+  balance: number | null;
+  onLoad: (pick: PlanPick) => void;
+}> = ({ plan, purpose, onPurpose, balance, onLoad }) => {
+  const pick = pickFor(plan, purpose);
+  return (
+    <section className="rounded-lg border border-line bg-card">
+      <div className="flex items-center justify-between gap-4 border-b border-line px-4 py-2.5">
+        <h2 className="font-semibold">Recommended for</h2>
+        <Segmented label="Recommended for" value={purpose} options={PURPOSES} onChange={onPurpose} />
+      </div>
+      {pick ? (
+        <div className="flex items-center justify-between gap-4 px-4 py-3">
+          <div className="min-w-0">
+            <div className="font-medium">
+              {pick.label} on {pick.gpu} with {formatContext(pick.context_length)} context
+            </div>
+            <p className="mt-0.5 text-xs text-dim">
+              Roughly {pick.tok_per_sec} tokens a second, {pick.units_per_hour.toFixed(1)} units per hour
+              {balance !== null && ` (${Math.floor(balance / pick.units_per_hour)} hours left)`}.
+              {!pick.meets_target && " No GPU gives this model the context that this needs; this is the closest."}
+              {plan?.supports_tools === false &&
+                purpose === "agents" &&
+                " It was not trained to call tools, so agents will work poorly with it."}
+            </p>
+          </div>
+          <Button kind="primary" icon={<Play className="size-3.5" />} onClick={() => onLoad(pick)}>
+            Load
+          </Button>
+        </div>
+      ) : (
+        <p className="flex min-h-[60px] items-center px-4 text-dim">
+          {plan ? "This model does not fit on any Colab GPU." : "Working out what fits"}
+        </p>
+      )}
+    </section>
   );
-  // Beyond 8-bit, files only get bigger, not noticeably better.
-  const sensible = fitting.filter((c) => !/F16|F32|BF16/.test(c.label));
-  return [...(sensible.length > 0 ? sensible : fitting)].sort((a, b) => b.sizeBytes - a.sizeBytes)[0] ?? null;
-}
+};
 
 const Detail: React.FC<{
   repoId: string;
@@ -73,6 +116,12 @@ const Detail: React.FC<{
   const [error, setError] = useState<string | null>(null);
   const [withVision, setWithVision] = useState(true);
   const [starting, setStarting] = useState<string | null>(null);
+  const [purpose, setPurpose] = useState<PlanPurpose>("chat");
+  const planQuery = useMemo(
+    () => ({ repo_id: repoId, media: withVision }),
+    [repoId, withVision]
+  );
+  const { plan, failed } = useModelPlan(planQuery);
 
   useEffect(() => {
     let stale = false;
@@ -98,10 +147,10 @@ const Detail: React.FC<{
   const { summary } = detail;
   const vram = app.gpus.find((g) => g.id === gpu)?.vram_gb ?? 0;
   const choices = choicesOf(detail);
-  const best = recommended(choices, vram);
+  const pick = pickFor(plan, purpose);
+  const best = choices.find((c) => pick !== null && c.filename === pick.filename) ?? null;
   const engine = detail.files.length > 0 ? "llama.cpp" : "vllm";
-  const projector =
-    detail.mmproj_files.find((f) => /(^|[^B])F16/i.test(f.filename)) ?? detail.mmproj_files[0] ?? null;
+  const projector = detail.projector;
   const mmproj = withVision ? (projector?.filename ?? null) : null;
 
   const save = async (choice: Choice) => {
@@ -120,6 +169,17 @@ const Detail: React.FC<{
     if (job) notify("Saving to Google Drive. Follow it in Models.", "ok");
   };
 
+  const run = (choice: Choice) =>
+    onRun({
+      repoId,
+      filename: choice.filename,
+      mmprojFilename: mmproj,
+      label: `${summary.name} ${choice.filename ? choice.label : ""}`.trim(),
+      sizeBytes: choice.sizeBytes,
+      engine,
+      purpose,
+    });
+
   return (
     <div className="space-y-5 p-6">
       <div className="flex items-start justify-between gap-4">
@@ -129,12 +189,24 @@ const Detail: React.FC<{
             {[
               summary.author,
               summary.params_b && `${summary.params_b}B parameters`,
-              summary.context_length && `up to ${Math.round(summary.context_length / 1024)}K context`,
+              (plan?.max_context ?? summary.context_length) &&
+                `up to ${formatContext(plan?.max_context ?? summary.context_length ?? 0)} context`,
               `${formatNumber(summary.downloads)} downloads`,
             ]
               .filter(Boolean)
               .join(" · ")}
           </p>
+          <div className="mt-2 flex gap-1.5">
+            {plan?.supports_tools && (
+              <Badge tone="accent" title="Knows how to call tools, so agents can use it">
+                Calls tools
+              </Badge>
+            )}
+            {summary.supports_reasoning && (
+              <Badge title="Can think before it answers">Thinks first</Badge>
+            )}
+            {summary.supports_vision && <Badge title="Accepts pictures">Sees images</Badge>}
+          </div>
         </div>
         <Button
           icon={<ExternalLink className="size-3.5" />}
@@ -143,6 +215,16 @@ const Detail: React.FC<{
           Model page
         </Button>
       </div>
+
+      {choices.length > 0 && !failed && (
+        <Recommendation
+          plan={plan}
+          purpose={purpose}
+          onPurpose={setPurpose}
+          balance={app.usage && !app.usage.error ? app.usage.balance : null}
+          onLoad={() => best && run(best)}
+        />
+      )}
 
       {projector && (
         <div className="flex items-center justify-between rounded-lg border border-line bg-card px-4 py-2.5">
@@ -160,6 +242,8 @@ const Detail: React.FC<{
       ) : (
         <div className="divide-y divide-line rounded-lg border border-line bg-card">
           {choices.map((c) => {
+            const option = plan?.options.find((o) => o.filename === c.filename);
+            const reach = option ? longestContext(option, gpu) : 0;
             const fit = FIT_LABEL[estimateFit(c.sizeBytes / 1e9, vram, 8192).fit];
             const saved = app.drive?.models.some(
               (m) =>
@@ -173,13 +257,21 @@ const Detail: React.FC<{
               <div key={c.filename ?? "all"} className="flex h-11 items-center gap-3 px-4">
                 <span className="min-w-0 flex-1 truncate" title={c.filename ?? undefined}>
                   <span className="font-medium">{c.label}</span>
-                  {c === best && <span className="ml-2 text-xs text-link">Best for {gpu}</span>}
+                  {c === best && <span className="ml-2 text-xs text-link">Recommended</span>}
                 </span>
                 <span className="w-16 text-right tabular-nums text-dim">{formatBytes(c.sizeBytes)}</span>
-                <span className="w-20 shrink-0">
-                  <Badge tone={fit.tone} title={fit.hint}>
-                    {fit.text}
-                  </Badge>
+                <span className="w-24 shrink-0">
+                  {reach > 0 ? (
+                    <Badge tone="ok" title={`Longest context on ${gpu}`}>
+                      {formatContext(reach)} context
+                    </Badge>
+                  ) : (
+                    plan && (
+                      <Badge tone={option ? "bad" : fit.tone} title={option ? `Needs more memory than ${gpu} has` : fit.hint}>
+                        {option ? `Not on ${gpu}` : fit.text}
+                      </Badge>
+                    )
+                  )}
                 </span>
                 {job ? (
                   <button type="button" onClick={onShowDownloads} className="w-36 text-xs text-dim hover:text-fg">
@@ -202,17 +294,7 @@ const Detail: React.FC<{
                     )}
                     <IconButton
                       label="Run without saving"
-                      onClick={() =>
-                        onRun({
-                          repoId,
-                          filename: c.filename,
-                          mmprojFilename: mmproj,
-                          label: `${summary.name} ${c.filename ? c.label : ""}`.trim(),
-                          sizeBytes: c.sizeBytes,
-                          engine,
-                          maxContext: summary.context_length,
-                        })
-                      }
+                      onClick={() => run(c)}
                     >
                       <Play className="size-3.5" />
                     </IconButton>
@@ -293,7 +375,6 @@ const ImageModelDetail: React.FC<{
               label: model.name,
               sizeBytes: model.size_bytes,
               engine: "sd.cpp",
-              maxContext: null,
             })
           }
         >
@@ -428,6 +509,7 @@ export const DiscoverView: React.FC<DiscoverViewProps> = ({ app, onRun, onShowDo
                       {m.author}
                       {m.params_b ? ` · ${m.params_b}B` : ""}
                       {m.supports_vision ? " · images" : ""}
+                      {m.supports_tools ? " · tools" : ""}
                     </span>
                     {fit && (
                       <Badge tone={fit.tone} title={`4-bit version on ${gpu}: ${fit.hint}`}>

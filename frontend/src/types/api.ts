@@ -244,6 +244,8 @@ export interface HubModelSummary {
   is_gguf: boolean;
   supports_reasoning: boolean;
   supports_vision: boolean;
+  /** Null when the model has no chat template to read. */
+  supports_tools: boolean | null;
   recommended_engine: EngineType;
   default_quant: string | null;
   default_filename: string | null;
@@ -255,8 +257,83 @@ export interface HubRepoDetail {
   summary: HubModelSummary;
   files: HubFileOption[];
   mmproj_files: HubFileOption[];
+  projector: HubFileOption | null;
   safetensors_total_bytes: number;
   vllm_fit_by_gpu: Record<string, VramFitAssessment>;
+}
+
+export type PlanPurpose = "chat" | "agents" | "documents";
+
+/** One version of a model. The records are keyed by context cache precision. */
+export interface PlanOption {
+  filename: string | null;
+  label: string;
+  size_bytes: number;
+  fixed_bytes: Record<string, number>;
+  token_bytes: Record<string, number>;
+  gpus: Partial<Record<GpuTier, { max_context: Record<string, number>; tok_per_sec: number }>>;
+}
+
+export interface PlanPick {
+  purpose: PlanPurpose;
+  filename: string | null;
+  label: string;
+  gpu: GpuTier;
+  context_length: number;
+  tok_per_sec: number;
+  units_per_hour: number;
+  meets_target: boolean;
+}
+
+export interface ModelPlan {
+  repo_id: string | null;
+  engine: EngineType;
+  max_context: number | null;
+  /** False when the numbers go by file size alone. */
+  exact: boolean;
+  supports_tools: boolean | null;
+  options: PlanOption[];
+  picks: PlanPick[];
+}
+
+export type AgentPermission =
+  | "start_vm"
+  | "stop_vm"
+  | "run_code"
+  | "transfer_files"
+  | "connect_drive"
+  | "load_model";
+export type AgentDecision = "allow_once" | "allow_session" | "deny";
+export type AgentPermissions = Partial<Record<AgentPermission, "ask" | "allow">>;
+
+export interface AgentCall {
+  id: string;
+  agent: string;
+  permission: AgentPermission;
+  title: string;
+  reason: string | null;
+  facts: { label: string; value: string }[];
+  detail: string | null;
+  status: "waiting_approval" | "running" | "done" | "denied" | "failed" | "cancelled";
+  output: string;
+  result: string | null;
+  created_at: string;
+  finished_at: string | null;
+}
+
+export interface AgentClient {
+  id: string;
+  name: string;
+  installed: boolean;
+  state: "connected" | "outdated" | "not_connected";
+  config_path: string;
+  problem: string | null;
+}
+
+export interface AgentSetup {
+  clients: AgentClient[];
+  config_json: string;
+  claude_code_command: string;
 }
 
 export interface DriveModelRecord {
@@ -450,11 +527,14 @@ export interface AppSettingsModel {
   openai_auto_start: boolean;
   hf_token_set: boolean;
   theme: "dark" | "light";
+  agent_permissions: AgentPermissions;
 }
 
 export interface CollabChatDesktopBridge {
   backendUrl: string;
   openExternal: (url: string) => Promise<void>;
+  /** Brings the window forward without taking the keyboard from the app in use. */
+  requestAttention: () => Promise<void>;
   /** Calls back when Settings is chosen in the app menu. Returns the unsubscribe function. */
   onOpenSettings: (callback: () => void) => () => void;
 }

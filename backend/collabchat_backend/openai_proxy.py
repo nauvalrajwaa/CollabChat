@@ -10,6 +10,7 @@ import socket
 import time
 import uuid
 from collections.abc import AsyncIterator
+from typing import Any
 
 import httpx
 import uvicorn
@@ -153,6 +154,53 @@ async def _record_api_log(
     event_bus.publish("api_request_log", entry.model_dump())
 
 
+def _token_counts(usage: dict[str, Any]) -> tuple[int | None, int | None]:
+    """Tokens sent and received, as OpenAI's or Anthropic's format names them."""
+    sent = usage.get("prompt_tokens", usage.get("input_tokens"))
+    if sent is not None:
+        # Anthropic's format leaves out what came from the cache; OpenAI's includes it.
+        sent += usage.get("cache_read_input_tokens") or 0
+    return (
+        sent,
+        usage.get("completion_tokens", usage.get("output_tokens")),
+    )
+
+
+def _blocks(content: Any) -> list[Any]:
+    return [{"type": "text", "text": content}] if isinstance(content, str) else list(content or [])
+
+
+def fold_late_system_messages(messages: list[Any], *, first_may_stay: bool) -> list[Any]:
+    """Turn system messages inside a conversation into text of the user's message there.
+
+    Agents such as Claude Code send them, but the chat templates of many open models only allow
+    one at the start and fail otherwise. They stay in their place, so that the engine can reuse
+    what it has already read. Neighbouring user messages are joined, because other templates
+    insist on alternating roles.
+    """
+    result: list[Any] = []
+    joins_next = False
+    for index, message in enumerate(messages):
+        role = message.get("role") if isinstance(message, dict) else None
+        is_late = role in ("system", "developer") and not (first_may_stay and index == 0)
+        if is_late:
+            text = [
+                {**block, "text": f"<system>\n{block['text']}\n</system>"}
+                for block in _blocks(message.get("content"))
+                if block.get("type") == "text"
+            ]
+            message = {"role": "user", "content": text}
+        previous = result[-1] if result else None
+        follows_user = isinstance(previous, dict) and previous.get("role") == "user"
+        if (is_late or (joins_next and role == "user")) and follows_user:
+            joined = _blocks(previous.get("content")) + _blocks(message.get("content"))
+            result[-1] = {**previous, "content": joined}
+        else:
+            result.append(message)
+        joins_next = is_late
+    return result
+
+
 def _bad_gateway_body(exc: Exception) -> bytes:
     return json.dumps(
         {"error": {"message": f"Upstream error: {exc}", "type": "bad_gateway"}}
@@ -232,6 +280,14 @@ def create_openai_router() -> APIRouter:
                 },
             )
 
+        if isinstance(messages := payload.get("messages"), list):
+            # In the Anthropic format the system prompt is a field of its own.
+            folded = fold_late_system_messages(
+                messages, first_may_stay=not subpath.startswith("/messages")
+            )
+            if folded != messages:
+                raw_body = json.dumps({**payload, "messages": folded}).encode("utf-8")
+
         model_name = payload.get("model") or engine_manager.status.model_name
         is_stream = bool(payload.get("stream", False))
 
@@ -267,8 +323,7 @@ def create_openai_router() -> APIRouter:
                 try:
                     data = resp.json()
                     usage = data.get("usage") or {}
-                    prompt_toks = usage.get("prompt_tokens")
-                    comp_toks = usage.get("completion_tokens")
+                    prompt_toks, comp_toks = _token_counts(usage)
                     if comp_toks and elapsed_ms > 0:
                         tps = comp_toks / (elapsed_ms / 1000.0)
                 except ValueError:
@@ -344,7 +399,7 @@ def create_openai_router() -> APIRouter:
             err_msg: str | None = None
 
             try:
-                async with client, contextlib.aclosing(upstream_resp):
+                async with contextlib.aclosing(client), contextlib.aclosing(upstream_resp):
                     async for line in upstream_resp.aiter_lines():
                         if not line:
                             yield b"\n"
@@ -356,21 +411,29 @@ def create_openai_router() -> APIRouter:
                                 continue
                             try:
                                 chunk_json = json.loads(data_part)
+                                # The Anthropic format sends typed events, one per piece of text.
+                                if chunk_json.get("type") == "content_block_delta":
+                                    first_token_time = first_token_time or time.perf_counter()
+                                    chunk_tokens += 1
                                 choices = chunk_json.get("choices") or []
                                 if choices:
                                     delta = choices[0].get("delta") or {}
                                     if (
                                         delta.get("content")
                                         or delta.get("reasoning_content")
+                                        or delta.get("tool_calls")
                                         or choices[0].get("text")
                                     ):
                                         if first_token_time is None:
                                             first_token_time = time.perf_counter()
                                         chunk_tokens += 1
-                                usage = chunk_json.get("usage")
+                                # Anthropic's format reports the input in its first event.
+                                opening = chunk_json.get("message") or {}
+                                usage = chunk_json.get("usage") or opening.get("usage")
                                 if isinstance(usage, dict):
-                                    prompt_toks = usage.get("prompt_tokens", prompt_toks)
-                                    comp_toks = usage.get("completion_tokens", comp_toks)
+                                    sent, received = _token_counts(usage)
+                                    prompt_toks = prompt_toks if sent is None else sent
+                                    comp_toks = comp_toks if received is None else received
                             except ValueError:
                                 pass
             except Exception as exc:
@@ -406,6 +469,19 @@ def create_openai_router() -> APIRouter:
     @router.post("/chat/completions")
     async def chat_completions(request: Request) -> Response:
         return await _proxy_post(request, "/chat/completions")
+
+    # The Anthropic format, which lets Claude Code and similar agents use the loaded model.
+    @router.post("/messages")
+    async def messages(request: Request) -> Response:
+        return await _proxy_post(request, "/messages")
+
+    @router.post("/messages/count_tokens")
+    async def count_tokens(request: Request) -> Response:
+        return await _proxy_post(request, "/messages/count_tokens")
+
+    @router.post("/responses")
+    async def responses(request: Request) -> Response:
+        return await _proxy_post(request, "/responses")
 
     @router.post("/completions")
     async def completions(request: Request) -> Response:

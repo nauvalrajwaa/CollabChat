@@ -19,4 +19,6 @@ Perintah, tata letak kode, dan jebakan: lihat `CLAUDE.md`. Diagram dan masa berl
 - 2026-12-30 - App membawa Python sendiri - app dari Finder tidak punya PATH ke uv atau Python user
 - 2026-12-30 - UI grafit netral, font sistem, satu aksen biru; hijau hanya untuk "berjalan/muat" - menggantikan tema slate + hijau
 - 2026-12-31 - `stable-diffusion.cpp` untuk membuat gambar - muat di T4 dan API-nya meniru OpenAI (ditolak: diffusers, instalasi berat dan boros RAM di VM 12 GB)
+- 2026-12-31 - Agent masuk lewat server MCP stdio milik app, persetujuan di app - Claude Desktop dan Antigravity sama-sama mendukungnya, dan agent tidak perlu login Colab sendiri (ditolak: skill `colab` langsung, login dan Drive-nya butuh terminal manusia)
+- 2026-12-31 - Rekomendasi dihitung dari header GGUF/config.json, bukan ukuran berkas - jendela geser dan lapisan hibrida membuat context jauh lebih murah dari taksiran lama
 - 2026-12-31 - API key di Keychain, bukan SQLite - key tidak ikut terbaca dari berkas data app

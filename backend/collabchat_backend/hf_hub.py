@@ -51,11 +51,18 @@ def aggregate_gguf_files(
     mmproj_files: list[HubFileOption] = []
     safetensors_total_bytes = 0
     split_groups: dict[str, list[tuple[str, int]]] = {}
+    # Some repositories carry the same weights again, in a subfolder or as one "consolidated" file.
+    has_own_weights = any(
+        f.endswith(".safetensors") and "/" not in f and not f.startswith("consolidated")
+        for f in file_sizes
+    )
 
     for fname, size_bytes in sorted(file_sizes.items()):
         lower_name = fname.lower()
         if lower_name.endswith(".safetensors"):
-            safetensors_total_bytes += size_bytes
+            is_copy = "/" in fname or lower_name.startswith("consolidated")
+            if not (has_own_weights and is_copy):
+                safetensors_total_bytes += size_bytes
             continue
         if not lower_name.endswith(".gguf") or _HELPER_RE.search(lower_name):
             continue
@@ -117,6 +124,12 @@ def aggregate_gguf_files(
     return gguf_files, mmproj_files, safetensors_total_bytes
 
 
+def choose_projector(files: list[HubFileOption]) -> HubFileOption | None:
+    """Prefer 16-bit float, which every GPU here can use at full speed."""
+    usual = [f for f in files if re.search(r"(^|[^B])F16", f.filename, re.IGNORECASE)]
+    return next(iter(usual or files), None)
+
+
 def _extract_params_b(text: str) -> float | None:
     match = _PARAMS_B_RE.search(text)
     if not match:
@@ -162,6 +175,11 @@ def _infer_flags(repo_id: str, tags: list[str]) -> tuple[bool, bool, bool, bool,
         else "vllm"
     )
     return is_unsloth, is_gguf, supports_reasoning, supports_vision, recommended_engine
+
+
+def template_supports_tools(template: Any) -> bool | None:
+    """Whether a chat template has a place for tool definitions; None without a template."""
+    return bool(re.search(r"\btools\b", template)) if isinstance(template, str) else None
 
 
 def _filter_curated(q: str, filter_tag: str, gpu: GpuTier, limit: int) -> list[HubModelSummary]:
@@ -240,6 +258,7 @@ def _summary_from_listing(item: dict[str, Any]) -> HubModelSummary:
         is_gguf=bool(gguf),
         supports_reasoning=supports_reasoning,
         supports_vision=supports_vision or item.get("pipeline_tag") == "image-text-to-text",
+        supports_tools=template_supports_tools(gguf.get("chat_template")),
         recommended_engine="llama.cpp" if gguf else "vllm",
         default_quant="Q4_K_M" if gguf else extract_quantization(repo_id),
         est_size_gb=est_gb,
@@ -250,7 +269,7 @@ def _summary_from_listing(item: dict[str, Any]) -> HubModelSummary:
 class HfHubClient:
     """Async Hugging Face Hub discovery and file/quantization metadata resolver."""
 
-    async def _auth_headers(self) -> dict[str, str]:
+    async def auth_headers(self) -> dict[str, str]:
         token = await db.get_hf_token()
         if token:
             return {"Authorization": f"Bearer {token}"}
@@ -287,7 +306,7 @@ class HfHubClient:
             params["author"] = "unsloth"
 
         try:
-            headers = await self._auth_headers()
+            headers = await self.auth_headers()
             async with httpx.AsyncClient(timeout=12.0, headers=headers) as client:
                 resp = await client.get(f"{_HF_API_BASE}/models", params=params)
                 resp.raise_for_status()
@@ -302,7 +321,7 @@ class HfHubClient:
     async def get_repo_detail(self, repo_id: str) -> HubRepoDetail:
         """Fetch exact GGUF quantizations, mmproj files, and safetensors sizes for a repo."""
         encoded = quote(repo_id, safe="/")
-        headers = await self._auth_headers()
+        headers = await self.auth_headers()
         model_data: dict[str, Any] = {}
         tree_entries: list[dict[str, Any]] = []
 
@@ -384,6 +403,7 @@ class HfHubClient:
             is_gguf=is_gguf,
             supports_reasoning=supports_reasoning,
             supports_vision=supports_vision,
+            supports_tools=template_supports_tools(gguf_meta.get("chat_template")),
             recommended_engine=rec_engine,
             default_quant=default_opt.quantization if default_opt else None,
             default_filename=default_opt.filename if default_opt else None,
@@ -394,6 +414,7 @@ class HfHubClient:
             summary=summary,
             files=gguf_files,
             mmproj_files=mmproj_files,
+            projector=choose_projector(mmproj_files),
             safetensors_total_bytes=safetensors_total_bytes,
             vllm_fit_by_gpu=vllm_fit,
         )

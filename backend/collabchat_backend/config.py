@@ -33,6 +33,11 @@ class Settings(BaseSettings):
         return self.data_dir / "collabchat.sqlite3"
 
     @property
+    def address_file(self) -> Path:
+        """Where the running app tells agents' bridges how to reach it."""
+        return self.data_dir / "address.json"
+
+    @property
     def attachments_dir(self) -> Path:
         return self.data_dir / "attachments"
 

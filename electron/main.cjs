@@ -323,6 +323,16 @@ app.on("second-instance", () => {
 
 ipcMain.handle("collabchat:open-external", (_event, url) => openExternal(url));
 
+/** An agent waits for an answer while the user is probably in another app. */
+ipcMain.handle("collabchat:request-attention", () => {
+  if (!mainWindow || mainWindow.isFocused()) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  // Without focus: a key meant for the other app must not land on a button here.
+  mainWindow.showInactive();
+  mainWindow.moveTop();
+  app.dock?.bounce("critical");
+});
+
 async function main() {
   await app.whenReady();
   buildMenu();

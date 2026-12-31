@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, computed_field
 
@@ -281,6 +281,8 @@ class HubModelSummary(BaseModel):
     is_gguf: bool = True
     supports_reasoning: bool = False
     supports_vision: bool = False
+    # Whether the chat template says how to call tools. None when there is no template to read.
+    supports_tools: bool | None = None
     recommended_engine: EngineType = "llama.cpp"
     default_quant: str | None = None
     default_filename: str | None = None
@@ -292,8 +294,54 @@ class HubRepoDetail(BaseModel):
     summary: HubModelSummary
     files: list[HubFileOption]
     mmproj_files: list[HubFileOption] = Field(default_factory=list)
+    # The one of them to use, which lets the model see and hear.
+    projector: HubFileOption | None = None
     safetensors_total_bytes: int = 0
     vllm_fit_by_gpu: dict[str, VramFitAssessment] = Field(default_factory=dict)
+
+
+PlanPurpose = Literal["chat", "agents", "documents"]
+
+
+class GpuReach(BaseModel):
+    """What one version of a model manages on one GPU."""
+
+    # Longest context that fits, by context cache precision. 0 when the model does not fit.
+    max_context: dict[str, int]
+    tok_per_sec: int
+
+
+class PlanOption(BaseModel):
+    filename: str | None
+    label: str
+    size_bytes: int
+    # GPU memory without any context, and for each token of it, by context cache precision.
+    fixed_bytes: dict[str, int]
+    token_bytes: dict[str, float]
+    gpus: dict[str, GpuReach]
+
+
+class PlanPick(BaseModel):
+    purpose: PlanPurpose
+    filename: str | None
+    label: str
+    gpu: GpuTier
+    context_length: int
+    tok_per_sec: int
+    units_per_hour: float
+    # False when no GPU reaches the context this purpose needs, so this is only the closest.
+    meets_target: bool
+
+
+class ModelPlan(BaseModel):
+    repo_id: str | None = None
+    engine: EngineType
+    max_context: int | None = None
+    # False when the estimate goes by file size alone.
+    exact: bool = True
+    supports_tools: bool | None = None
+    options: list[PlanOption]
+    picks: list[PlanPick]
 
 
 class DriveModelRecord(BaseModel):
@@ -533,6 +581,114 @@ class ApiRequestLog(BaseModel):
     error: str | None = None
 
 
+# ----------------------------------------------------------------------
+# AI agents that use Colab through this app
+# ----------------------------------------------------------------------
+
+AgentPermission = Literal[
+    "start_vm", "stop_vm", "run_code", "transfer_files", "connect_drive", "load_model"
+]
+AgentDecision = Literal["allow_once", "allow_session", "deny"]
+
+
+class AgentFact(BaseModel):
+    label: str
+    value: str
+
+
+class AgentCall(BaseModel):
+    """One request of an agent, from question to result."""
+
+    id: str
+    agent: str
+    permission: AgentPermission
+    title: str
+    # The agent's own words, which may be wrong or misleading.
+    reason: str | None = None
+    facts: list[AgentFact] = Field(default_factory=list)
+    detail: str | None = None
+    status: Literal["waiting_approval", "running", "done", "denied", "failed", "cancelled"]
+    output: str = ""
+    result: str | None = None
+    created_at: str
+    finished_at: str | None = None
+
+
+class StartVmArgs(BaseModel):
+    kind: Literal["start_vm"]
+    gpu: GpuTier = "T4"
+    high_ram: bool = False
+
+
+class StopVmArgs(BaseModel):
+    kind: Literal["stop_vm"]
+    vm: str | None = None
+
+
+class RunCodeArgs(BaseModel):
+    kind: Literal["run_code"]
+    code: str = Field(min_length=1, max_length=200_000)
+    language: Literal["python", "bash"] = "python"
+    vm: str | None = None
+    timeout_minutes: float = Field(default=60, gt=0, le=720)
+
+
+class CopyFileArgs(BaseModel):
+    kind: Literal["copy_file"]
+    direction: Literal["to_vm", "from_vm"]
+    local_path: str = Field(min_length=1)
+    vm_path: str = Field(min_length=1)
+    vm: str | None = None
+    overwrite: bool = False
+
+
+class ConnectDriveArgs(BaseModel):
+    kind: Literal["connect_drive"]
+    vm: str | None = None
+
+
+class LoadModelArgs(BaseModel):
+    kind: Literal["load_model"]
+    repo_id: str | None = None
+    drive_model_id: str | None = None
+    filename: str | None = None
+    gpu: Literal["T4", "L4", "G4", "A100", "H100"] | None = None
+    context_length: int | None = Field(default=None, ge=2048)
+    purpose: PlanPurpose = "agents"
+
+
+class AgentRequest(BaseModel):
+    agent: str = Field(min_length=1, max_length=60)
+    reason: str | None = Field(default=None, max_length=500)
+    action: Annotated[
+        StartVmArgs | StopVmArgs | RunCodeArgs | CopyFileArgs | ConnectDriveArgs | LoadModelArgs,
+        Field(discriminator="kind"),
+    ]
+
+
+class AgentAnswer(BaseModel):
+    decision: AgentDecision
+
+
+class AgentClient(BaseModel):
+    """An AI app that can be connected to CollabChat."""
+
+    id: str
+    name: str
+    installed: bool
+    # "outdated": an entry exists but starts another copy of CollabChat.
+    state: Literal["connected", "outdated", "not_connected"]
+    config_path: str
+    problem: str | None = None
+
+
+class AgentSetup(BaseModel):
+    clients: list[AgentClient]
+    # For any other agent: the server entry, and the command that adds it to Claude Code.
+    config_json: str
+    claude_code_command: str
+
+
 class AppSettingsModel(BaseModel):
     drive_mount_path: str = "/content/drive"
     drive_models_subpath: str = "MyDrive/CollabChat/models"
@@ -545,6 +701,8 @@ class AppSettingsModel(BaseModel):
     openai_auto_start: bool = True
     hf_token_set: bool = False
     theme: Literal["dark", "light"] = "dark"
+    # Requests of agents that need no question. Everything not listed is asked.
+    agent_permissions: dict[AgentPermission, Literal["ask", "allow"]] = Field(default_factory=dict)
 
 
 class UpdateAppSettingsRequest(BaseModel):
@@ -559,3 +717,4 @@ class UpdateAppSettingsRequest(BaseModel):
     openai_auto_start: bool | None = None
     hf_token: str | None = None
     theme: Literal["dark", "light"] | None = None
+    agent_permissions: dict[AgentPermission, Literal["ask", "allow"]] | None = None

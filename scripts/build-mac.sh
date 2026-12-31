@@ -52,7 +52,7 @@ codesign --force --deep --sign - "$APP"
 # Smoke test with an empty environment, the way Finder starts apps.
 (cd "$APP/Contents/Resources/backend" &&
   env -i HOME="$HOME" PATH=/usr/bin:/bin PYTHONDONTWRITEBYTECODE=1 \
-    ../python/bin/python3 -c 'import collabchat_backend.main, colab_cli.cli')
+    ../python/bin/python3 -c 'import collabchat_backend.main, collabchat_backend.mcp_server, colab_cli.cli')
 codesign --verify --deep --strict "$APP"
 
 echo "==> Disk image"

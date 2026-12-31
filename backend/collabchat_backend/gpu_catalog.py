@@ -100,7 +100,7 @@ QUANT_PATTERN = re.compile(
 )
 
 # Relative memory bandwidth (GB/s) for rough single-user tok/s intuition
-_GPU_BANDWIDTH_GBS: dict[GpuTier, float] = {
+GPU_BANDWIDTH_GBS: dict[GpuTier, float] = {
     "CPU": 40.0,
     "T4": 300.0,
     "L4": 300.0,
@@ -142,7 +142,7 @@ def estimate_vram_fit(
         )
 
     ratio = est_vram / spec.vram_gb
-    bw = _GPU_BANDWIDTH_GBS[gpu]
+    bw = GPU_BANDWIDTH_GBS[gpu]
     raw_tps = max(3.0, (bw / max(model_size_gb, 1.5)) * 0.62)
 
     if ratio <= 0.85:

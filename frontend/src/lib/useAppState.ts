@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type {
+  AgentCall,
   ApiRequestLog,
   AppSettingsModel,
   AuthVerificationReport,
@@ -18,6 +19,7 @@ import type {
 } from "../types/api";
 import {
   connectEventStream,
+  getAgentCalls,
   getColabGpus,
   getColabSessions,
   getColabUsage,
@@ -60,6 +62,8 @@ export interface AppState {
   consent: DriveConsentPrompt | null;
   /** Null until loaded. */
   providers: Provider[] | null;
+  /** What agents asked for, newest first. */
+  agentCalls: AgentCall[];
   refresh: () => Promise<void>;
   refreshAuth: () => Promise<void>;
   setEngine: (next: EngineStatus) => void;
@@ -68,6 +72,7 @@ export interface AppState {
   setDrive: (next: DriveModelsResponse) => void;
   setConsent: (next: DriveConsentPrompt | null) => void;
   refreshProviders: () => Promise<void>;
+  refreshAgentCalls: () => Promise<void>;
   clearLogs: () => void;
   clearRequests: () => void;
 }
@@ -90,9 +95,14 @@ export function useAppState(): AppState {
   const [consent, setConsent] = useState<DriveConsentPrompt | null>(null);
 
   const [providers, setProviders] = useState<Provider[] | null>(null);
+  const [agentCalls, setAgentCalls] = useState<AgentCall[]>([]);
 
   const refreshProviders = useCallback(async () => {
     setProviders(await getProviders());
+  }, []);
+
+  const refreshAgentCalls = useCallback(async () => {
+    setAgentCalls(await getAgentCalls());
   }, []);
 
   const refresh = useCallback(async () => {
@@ -111,6 +121,7 @@ export function useAppState(): AppState {
       apply(getEngineLogs(250), setLogs),
       apply(getSettings(), setSettings),
       apply(getProviders(), setProviders),
+      apply(getAgentCalls(), setAgentCalls),
       apply(getPendingDriveConsents(), (list) =>
         setConsent(list.find((p) => p.status === "waiting" || p.status === "completing") ?? null)
       ),
@@ -135,6 +146,14 @@ export function useAppState(): AppState {
       drive_consent_required: (d) => setConsent(d as DriveConsentPrompt),
       engine_log: (d) => setLogs((prev) => [...prev.slice(-499), d as EngineLogEntry]),
       api_request_log: (d) => setRequests((prev) => [d as ApiRequestLog, ...prev].slice(0, 200)),
+      agent_call: (d) => {
+        const call = d as AgentCall;
+        setAgentCalls((prev) =>
+          prev.some((c) => c.id === call.id)
+            ? prev.map((c) => (c.id === call.id ? call : c))
+            : [call, ...prev].slice(0, 60)
+        );
+      },
       download_progress: (d) => {
         const job = d as DownloadJob;
         setDownloads((prev) =>
@@ -155,16 +174,11 @@ export function useAppState(): AppState {
     handlers.drive_consent_updated = onConsentChange;
     handlers.api_request = handlers.api_request_log;
 
-    return connectEventStream(
-      (ev) => {
-        if (ev.data) handlers[ev.type]?.(ev.data);
-      },
-      (up) => {
-        setConnected(up);
-        // Also catches up on whatever happened while the stream was down.
-        if (up) void refresh();
-      }
-    );
+    return connectEventStream(handlers, (up) => {
+      setConnected(up);
+      // Also catches up on whatever happened while the stream was down.
+      if (up) void refresh();
+    });
   }, [refresh]);
 
   const sessionCount = sessions.length;
@@ -217,6 +231,7 @@ export function useAppState(): AppState {
       settings,
       consent,
       providers,
+      agentCalls,
       refresh,
       refreshAuth,
       setEngine,
@@ -225,9 +240,10 @@ export function useAppState(): AppState {
       setDrive,
       setConsent,
       refreshProviders,
+      refreshAgentCalls,
       clearLogs: () => setLogs([]),
       clearRequests: () => setRequests([]),
     }),
-    [connected, gpus, usage, sessions, engine, telemetry, logs, drive, downloads, auth, server, requests, settings, consent, providers, refresh, refreshAuth, refreshProviders]
+    [connected, gpus, usage, sessions, engine, telemetry, logs, drive, downloads, auth, server, requests, settings, consent, providers, agentCalls, refresh, refreshAuth, refreshProviders, refreshAgentCalls]
   );
 }

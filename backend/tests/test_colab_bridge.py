@@ -112,7 +112,7 @@ def _install_fake_runtime(
     # The real store is the user's own colab CLI session file.
     monkeypatch.setattr(cb_mod.colab_state, "_store", MagicMock(), raising=False)
     monkeypatch.setattr(cb_mod.colab_state, "_history", MagicMock(), raising=False)
-    monkeypatch.setattr(bridge, "_get_fresh_session_sync", lambda _name: fake_session)
+    monkeypatch.setattr(bridge, "fresh_session", lambda _name: fake_session)
     monkeypatch.setattr(bridge, "_load_credentials_non_interactive", lambda: (_FakeCreds(), None))
 
     idx = {"i": 0}
