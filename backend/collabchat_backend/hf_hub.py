@@ -34,13 +34,24 @@ _CHAT_PIPELINES = {
     "any-to-any",
     "text2text-generation",
 }
+_IMAGE_PIPELINES = {"text-to-image", "image-to-image", "image-text-to-image"}
+# Filters that are applied here, because Hugging Face has no label for them.
+_OWN_FILTERS = ("tools", "reasoning", "coding")
+_CODING_RE = re.compile(
+    r"(?<![a-z])cod(er|e|ing)(?![a-z])|codestral|devstral|starcoder|codellama|codegemma", re.I
+)
+_THINKING_SWITCH_RE = re.compile(r"enable_thinking|reasoning_effort")
+_THINKING_NAME_RE = re.compile(r"(?<![a-z0-9])(r1|qwq)(?![a-z0-9])|thinking|reasoning", re.I)
 _EXPAND = ("downloads", "likes", "tags", "pipeline_tag", "gguf", "safetensors")
 _HF_API_BASE = "https://huggingface.co/api"
 _PARAMS_B_RE = re.compile(r"(\d+(?:\.\d+)?)\s*[bB]\b")
 # Speculative-decoding heads, lookup tables and calibration data: GGUF files that are not models
 # by themselves. They are marked at the start of the name, by their folder, or before the quant.
+# An adapter (LoRA) has no quant after its mark; with one, it is a model merged with its adapter.
 _HELPER = r"(mtp|dflash\d*|draft|eagle\d*|imatrix|engram)"
-_HELPER_RE = re.compile(rf"(^|/){_HELPER}[-_./]|[-_.](dflash\d*|engram)[-_.][^/]*$")
+_HELPER_RE = re.compile(
+    rf"(^|/){_HELPER}[-_./]|[-_.](dflash\d*|engram)[-_.][^/]*$|[-_.]lora\.gguf$"
+)
 _SPLIT_SHARD_RE = re.compile(
     r"^(?P<prefix>.+)-(?P<idx>\d{5})-of-(?P<total>\d{5})\.gguf$", re.IGNORECASE
 )
@@ -190,6 +201,36 @@ def template_supports_tools(template: Any) -> bool | None:
     return bool(re.search(r"\btools\b", template)) if isinstance(template, str) else None
 
 
+def _thinks_first(repo_id: str, template: Any, guess: bool) -> bool:
+    """Whether a model can think before it answers; `guess` counts only without a template."""
+    if _THINKING_NAME_RE.search(repo_id):
+        return True
+    if not isinstance(template, str):
+        return guess
+    if _THINKING_SWITCH_RE.search(template):
+        return True
+    # Instruct versions keep the tag only to remove old thoughts from the history.
+    return "<think>" in template and "instruct" not in repo_id.lower()
+
+
+def _creates_images(item: dict[str, Any]) -> bool:
+    repo_id, tags = str(item.get("id") or ""), map(str, item.get("tags") or [])
+    return item.get("pipeline_tag") in _IMAGE_PIPELINES and image_note(repo_id, tags) is None
+
+
+def _has_ability(model: HubModelSummary, tag: str) -> bool:
+    """Whether a model belongs under one of the filters that are applied here."""
+    if tag not in _OWN_FILTERS:
+        return True
+    if model.creates_images or model.image_note:
+        return False
+    if tag == "tools":
+        return model.supports_tools is True
+    if tag == "reasoning":
+        return model.supports_reasoning
+    return bool(_CODING_RE.search(" ".join([model.repo_id, *model.tags])))
+
+
 def _filter_curated(q: str, filter_tag: str, gpu: GpuTier, limit: int) -> list[HubModelSummary]:
     items = get_curated_models()
     query = q.strip().lower()
@@ -264,10 +305,12 @@ def _summary_from_listing(item: dict[str, Any]) -> HubModelSummary:
         context_length=gguf.get("context_length"),
         is_unsloth=is_unsloth,
         is_gguf=bool(gguf),
-        supports_reasoning=supports_reasoning,
-        supports_vision=supports_vision or item.get("pipeline_tag") == "image-text-to-text",
+        supports_reasoning=_thinks_first(repo_id, gguf.get("chat_template"), supports_reasoning),
+        supports_vision=supports_vision
+        or item.get("pipeline_tag") in ("image-text-to-text", "any-to-any"),
         supports_tools=template_supports_tools(gguf.get("chat_template")),
         image_note=image_note(repo_id, tags),
+        creates_images=_creates_images(item),
         recommended_engine="llama.cpp" if gguf else "vllm",
         default_quant="Q4_K_M" if gguf else extract_quantization(repo_id),
         est_size_gb=est_gb,
@@ -293,15 +336,20 @@ class HfHubClient:
         filter_tag: str = "all",
         gpu: GpuTier = "L4",
         limit: int = 24,
+        image_models: bool = False,
     ) -> list[HubModelSummary]:
-        """Search Hugging Face models with curated fallback when offline or rate-limited."""
+        """Search Hugging Face models with curated fallback when offline or rate-limited.
+
+        With `image_models`, a search by name also returns models that create images. They are
+        marked, so that the user sees why they are not among the chat models.
+        """
         query = q.strip()
         tag = filter_tag.strip().lower()
         params: dict[str, Any] = {
             "sort": "downloads" if query else "trendingScore",
             "direction": "-1",
             # Over-fetch, because models that cannot chat are dropped below.
-            "limit": min(limit * 2, 100),
+            "limit": 100 if tag in _OWN_FILTERS else min(limit * 2, 100),
             "expand[]": list(_EXPAND),
             "filter": "safetensors" if tag == "vllm" else "gguf",
         }
@@ -311,7 +359,9 @@ class HfHubClient:
             params["pipeline_tag"] = "image-text-to-text"
         elif tag == "vllm":
             params["pipeline_tag"] = "text-generation"
-        if tag == "unsloth" or (tag == "all" and not query):
+        if tag == "coding" and not query:
+            params["search"] = "coder"
+        if tag == "unsloth" or (tag in ("all", *_OWN_FILTERS) and not query):
             params["author"] = "unsloth"
 
         try:
@@ -324,8 +374,13 @@ class HfHubClient:
             logger.warning("HF Hub search failed (%s); falling back to curated list.", exc)
             return _filter_curated(q, filter_tag, gpu, limit)
 
-        results = [_summary_from_listing(item) for item in raw_items if _is_chat_model(item, tag)]
-        return results[:limit]
+        with_images = image_models and bool(query) and tag in ("all", "unsloth")
+        found = (
+            _summary_from_listing(item)
+            for item in raw_items
+            if _is_chat_model(item, tag) or (with_images and _creates_images(item))
+        )
+        return [model for model in found if _has_ability(model, tag)][:limit]
 
     async def get_repo_detail(self, repo_id: str) -> HubRepoDetail:
         """Fetch exact GGUF quantizations, mmproj files, and safetensors sizes for a repo."""
@@ -410,10 +465,13 @@ class HfHubClient:
             context_length=gguf_meta.get("context_length"),
             is_unsloth=is_unsloth,
             is_gguf=is_gguf,
-            supports_reasoning=supports_reasoning,
+            supports_reasoning=_thinks_first(
+                repo_id, gguf_meta.get("chat_template"), supports_reasoning
+            ),
             supports_vision=supports_vision,
             supports_tools=template_supports_tools(gguf_meta.get("chat_template")),
             image_note=image_note(repo_id, tags),
+            creates_images=_creates_images({**model_data, "id": repo_id}),
             recommended_engine=rec_engine,
             default_quant=default_opt.quantization if default_opt else None,
             default_filename=default_opt.filename if default_opt else None,

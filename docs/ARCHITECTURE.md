@@ -62,6 +62,7 @@ Audited directly from `colab_cli/auth.py`, `colab_cli/common.py`, `colab_cli/com
 - When a provider rejects an optional setting such as `temperature`, the request is repeated without it.
 - Replies have no length limit unless the user sets one; they end when the model is done or its context is full. For llama.cpp, thinking gets at most half of the free room (`thinking_budget_tokens`), so it cannot use up the answer's share. `metrics.cut_off` says why a reply ended early.
 - A model that never closes its thinking has its answer in `reasoning_content`; `chat.py` then shows that as the answer.
+- Discover's categories come from `hf_hub.py`. Hugging Face has labels for "Reads images" only; tools and thinking are read from the chat template, coding from the name. A search by name also lists image models, marked as not runnable unless they are in `image_models.py`.
 - `image_models.image_note` recognizes models that only help an image model (prompt writers, text encoders) by repository name and tags. Prompt writers get no tools and do not think.
 
 ### Web tools (`web_tools.py`)

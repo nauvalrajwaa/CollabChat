@@ -7,10 +7,10 @@ Aplikasi macOS untuk menjalankan LLM di GPU Google Colab milik Anda (T4, L4, G4,
 - **Chat** dengan Markdown, rumus, kode, dan isi "Thoughts" dari model yang bernalar. Panjang balasan tidak dibatasi kecuali Anda mengaturnya.
 - **Akses web di chat**: model bisa mencari di web dan membuka halaman atau PDF, tanpa API key. Nyalakan atau matikan dengan ikon globe di kotak pesan. Kata pencarian dikirim dari Mac ini ke mesin pencari umum.
 - **Lampiran**: gambar, audio, video, dan dokumen (PDF, Word, teks). App hanya mengirim jenis yang bisa dibaca model yang aktif, dan memberi tahu bila tidak bisa.
-- **Membuat gambar**: FLUX.2 klein dan FLUX.3 Image klein (keduanya juga mengedit gambar) serta Z-Image Turbo, di GPU Colab. Buka Discover, lalu Image creation. Untuk FLUX.3, tulis deskripsi adegan yang lengkap.
+- **Membuat gambar**: FLUX.2 klein dan FLUX.3 Image klein (keduanya juga mengedit gambar) serta Z-Image Turbo, di GPU Colab. Buka Discover, lalu Creates images. Untuk FLUX.3, tulis deskripsi adegan yang lengkap.
 - **Model online**: pakai API key sendiri dari OpenAI, Anthropic, Google Gemini, OpenRouter, Groq, Mistral, DeepSeek, xAI, Together AI, atau server lain yang kompatibel. Key disimpan di Keychain macOS.
 - **Agents**: Claude Desktop, Antigravity, Claude Code, dan app MCP lain bisa memakai GPU Colab lewat CollabChat, dengan persetujuan Anda di app.
-- **Discover**: cari model di Hugging Face (termasuk Unsloth). Untuk chat, agent, atau dokumen panjang, app menyarankan versi, GPU, dan context yang paling hemat, serta menampilkan context terpanjang yang muat di tiap GPU.
+- **Discover**: cari model di Hugging Face (termasuk Unsloth), dengan kategori: memakai tool, berpikir dulu, koding, membaca gambar, dan membuat gambar. Setiap model diberi tanda kemampuannya. Untuk chat, agent, atau dokumen panjang, app menyarankan versi, GPU, dan context yang paling hemat, serta menampilkan context terpanjang yang muat di tiap GPU.
 - **Models**: model di `My Drive/CollabChat/models`. Unduhan memakai VM CPU murah yang berhenti sendiri setelah Drive selesai menyimpan.
 - **GPUs**: VM yang menyala, pemakaian VRAM, sisa compute unit, dan perkiraan jam per GPU.
 - **Hemat compute unit**: model dilepas dan VM dihentikan otomatis saat menganggur (bawaan 45 menit). Saat keluar, app menanyakan nasib VM yang masih menyala.

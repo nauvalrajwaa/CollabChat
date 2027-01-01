@@ -314,6 +314,7 @@ def create_server(app: AppConnection) -> MCPServer:
                 "supports_tool_calls": m["supports_tools"],
                 "accepts_images": m["supports_vision"],
                 "downloads": m["downloads"],
+                **({"note": m["image_note"]} if m["image_note"] else {}),
             }
             for m in found
         ]

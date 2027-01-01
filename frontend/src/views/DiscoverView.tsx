@@ -27,13 +27,55 @@ import {
   useFeedback,
 } from "../components/ui";
 
-const FILTERS: { value: HubFilter; label: string }[] = [
-  { value: "all", label: "Popular" },
-  { value: "unsloth", label: "Unsloth" },
-  { value: "vision", label: "Vision" },
-  { value: "vllm", label: "vLLM" },
-  { value: "images", label: "Image creation" },
+const FILTERS: { value: HubFilter; label: string; hint: string }[] = [
+  { value: "all", label: "All", hint: "Popular models for chat; a search also finds image models" },
+  { value: "tools", label: "Calls tools", hint: "For agents such as Claude Code, Cline or Hermes" },
+  { value: "reasoning", label: "Thinks first", hint: "Can think before they answer" },
+  { value: "coding", label: "Coding", hint: "Made for writing code" },
+  { value: "vision", label: "Reads images", hint: "Answer questions about pictures, but do not create them" },
+  { value: "images", label: "Creates images", hint: "Draw pictures from your description" },
+  { value: "unsloth", label: "Unsloth", hint: "Converted by Unsloth" },
+  { value: "vllm", label: "vLLM", hint: "Full models for the vLLM engine" },
 ];
+
+/** What a model does, in the words of the filters. */
+function abilities(m: HubModelSummary): string {
+  if (m.creates_images) return "Creates images, cannot run here";
+  if (m.image_note) return "Helps an image model, creates no images";
+  return [
+    "Chat",
+    m.supports_vision && "reads images",
+    m.supports_tools && "calls tools",
+    m.supports_reasoning && "thinks first",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+
+const FilterChips: React.FC<{ value: HubFilter; onChange: (next: HubFilter) => void }> = ({
+  value,
+  onChange,
+}) => (
+  <div role="radiogroup" aria-label="Filter" className="flex flex-wrap gap-1.5">
+    {FILTERS.map((f) => (
+      <button
+        key={f.value}
+        type="button"
+        role="radio"
+        aria-checked={f.value === value}
+        title={f.hint}
+        onClick={() => onChange(f.value)}
+        className={`h-6 whitespace-nowrap rounded-full border px-2 text-xs font-medium transition-colors ${
+          f.value === value
+            ? "border-accent bg-hover text-fg"
+            : "border-line-strong text-dim hover:text-fg"
+        }`}
+      >
+        {f.label}
+      </button>
+    ))}
+  </div>
+);
 
 interface DiscoverViewProps {
   app: AppState;
@@ -147,6 +189,27 @@ const Detail: React.FC<{
   if (!detail) return <Empty title="Loading files" />;
 
   const { summary } = detail;
+  if (summary.creates_images) {
+    return (
+      <Empty title={`${summary.name} creates images, but cannot run here`}>
+        <p className="mx-auto max-w-md text-dim">
+          An image model needs several matching files. CollabChat runs the ones that it has put
+          together and knows the settings for.
+        </p>
+        <div className="mt-4 flex justify-center gap-2">
+          <Button kind="primary" onClick={onShowImageModels}>
+            Show image models that run here
+          </Button>
+          <Button
+            icon={<ExternalLink className="size-3.5" />}
+            onClick={() => void attempt(() => openExternal(`https://huggingface.co/${repoId}`))}
+          >
+            Model page
+          </Button>
+        </div>
+      </Empty>
+    );
+  }
   const vram = app.gpus.find((g) => g.id === gpu)?.vram_gb ?? 0;
   const choices = choicesOf(detail);
   const pick = pickFor(plan, purpose);
@@ -207,7 +270,9 @@ const Detail: React.FC<{
             {summary.supports_reasoning && (
               <Badge title="Can think before it answers">Thinks first</Badge>
             )}
-            {summary.supports_vision && <Badge title="Accepts pictures">Sees images</Badge>}
+            {summary.supports_vision && (
+              <Badge title="Answers questions about pictures, but does not create them">Reads images</Badge>
+            )}
           </div>
         </div>
         <Button
@@ -401,37 +466,43 @@ export const DiscoverView: React.FC<DiscoverViewProps> = ({ app, initialFilter, 
   const [gpuChoice, setGpuChoice] = useState<GpuTier | null>(null);
   const [results, setResults] = useState<HubModelSummary[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [selected, setSelected] = useState<string | null>(null);
+  // What the user clicked; until then, or once it is gone from the list, the first one is shown.
+  const [clicked, setClicked] = useState<string | null>(null);
   const [imageModels, setImageModels] = useState<ImageModel[]>([]);
   const imagesOnly = filter === "images";
-  const words = query.trim().toLowerCase();
-  const shownImages = imageModels.filter((m) => `${m.name} ${m.author}`.toLowerCase().includes(words));
-  const selectedImage = shownImages.find((m) => m.id === selected) ?? shownImages[0];
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  const matchingImages = imageModels.filter((m) =>
+    words.every((word) => `${m.name} ${m.author}`.toLowerCase().includes(word))
+  );
+  // A search by name shows these above what Hugging Face finds.
+  const shownImages = imagesOnly || (filter === "all" && words.length > 0) ? matchingImages : [];
+  const clickedModel = imagesOnly ? undefined : results?.find((m) => m.repo_id === clicked);
+  const selectedImage =
+    shownImages.find((m) => m.id === clicked) ?? (clickedModel ? undefined : shownImages[0]);
+  const selected = selectedImage ? null : ((clickedModel ?? results?.[0])?.repo_id ?? null);
 
   const gpus = app.gpus.filter((g) => g.id !== "CPU");
   const gpu = gpuChoice ?? app.settings?.default_gpu ?? "L4";
   const vram = gpus.find((g) => g.id === gpu)?.vram_gb ?? 0;
 
   useEffect(() => {
-    const controller = new AbortController();
+    let stale = false;
+    getImageModels()
+      .then((list) => !stale && setImageModels(list))
+      .catch((err: unknown) => !stale && setError(errorText(err)));
+    return () => {
+      stale = true;
+    };
+  }, []);
+
+  useEffect(() => {
     setError(null);
-    if (imagesOnly) {
-      getImageModels()
-        .then(setImageModels)
-        .catch((err: unknown) => {
-          if (!controller.signal.aborted) setError(errorText(err));
-        });
-      return () => controller.abort();
-    }
+    if (imagesOnly) return;
+    const controller = new AbortController();
     const timer = setTimeout(
       () => {
         searchHubModels(query.trim(), filter, controller.signal)
-          .then((list) => {
-            setResults(list);
-            setSelected((prev) =>
-              list.some((m) => m.repo_id === prev) ? prev : (list[0]?.repo_id ?? null)
-            );
-          })
+          .then(setResults)
           .catch((err: unknown) => {
             if (!controller.signal.aborted) setError(errorText(err));
           });
@@ -469,33 +540,33 @@ export const DiscoverView: React.FC<DiscoverViewProps> = ({ app, initialFilter, 
               ))}
             </Select>
           </div>
-          <Segmented label="Filter" value={filter} options={FILTERS} onChange={setFilter} />
+          <FilterChips value={filter} onChange={setFilter} />
         </div>
         <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
           {error && <p className="p-3 text-bad">{error}</p>}
-          {imagesOnly &&
-            shownImages.map((m) => (
-              <button
-                key={m.id}
-                type="button"
-                aria-current={m === selectedImage}
-                onClick={() => setSelected(m.id)}
-                className={`block w-full rounded-md px-3 py-2 text-left ${m === selectedImage ? "bg-hover" : "hover:bg-hover/60"}`}
-              >
-                <div className="truncate font-medium">{m.name}</div>
-                <div className="flex justify-between gap-2 text-xs text-dim">
-                  <span className="truncate">
-                    {m.author} · {m.can_edit ? "creates and edits" : "creates"}
-                  </span>
-                  <span className="tabular-nums">{formatBytes(m.size_bytes)}</span>
-                </div>
-              </button>
-            ))}
+          {shownImages.map((m) => (
+            <button
+              key={m.id}
+              type="button"
+              aria-current={m === selectedImage}
+              onClick={() => setClicked(m.id)}
+              className={`block w-full rounded-md px-3 py-2 text-left ${m === selectedImage ? "bg-hover" : "hover:bg-hover/60"}`}
+            >
+              <div className="truncate font-medium">{m.name}</div>
+              <div className="flex justify-between gap-2 text-xs text-dim">
+                <span className="truncate">{m.author}</span>
+                <span className="tabular-nums">{formatBytes(m.size_bytes)}</span>
+              </div>
+              <div className="truncate text-xs text-link">
+                {m.can_edit ? "Creates and edits images" : "Creates images"}
+              </div>
+            </button>
+          ))}
           {imagesOnly && imageModels.length > 0 && shownImages.length === 0 && (
             <Empty title="No matching image model" />
           )}
           {!imagesOnly && !error && results === null && <p className="p-3 text-dim">Loading models</p>}
-          {!imagesOnly && !error && results?.length === 0 && (
+          {!imagesOnly && !error && results?.length === 0 && shownImages.length === 0 && (
             <Empty title="No models found">
               <p className="text-dim">Try a shorter name, such as "qwen" or "gemma".</p>
             </Empty>
@@ -509,7 +580,7 @@ export const DiscoverView: React.FC<DiscoverViewProps> = ({ app, initialFilter, 
                   key={m.repo_id}
                   type="button"
                   aria-current={m.repo_id === selected}
-                  onClick={() => setSelected(m.repo_id)}
+                  onClick={() => setClicked(m.repo_id)}
                   className={`block w-full rounded-md px-3 py-2 text-left ${m.repo_id === selected ? "bg-hover" : "hover:bg-hover/60"}`}
                 >
                   <div className="truncate font-medium">{m.name.replace(/-GGUF$/i, "")}</div>
@@ -517,14 +588,15 @@ export const DiscoverView: React.FC<DiscoverViewProps> = ({ app, initialFilter, 
                     <span className="truncate">
                       {m.author}
                       {m.params_b ? ` · ${m.params_b}B` : ""}
-                      {m.supports_vision ? " · images" : ""}
-                      {m.supports_tools ? " · tools" : ""}
                     </span>
-                    {fit && (
+                    {fit && !m.creates_images && (
                       <Badge tone={fit.tone} title={`4-bit version on ${gpu}: ${fit.hint}`}>
                         {fit.text}
                       </Badge>
                     )}
+                  </div>
+                  <div className={`truncate text-xs ${m.creates_images || m.image_note ? "text-warn" : "text-dim"}`}>
+                    {abilities(m)}
                   </div>
                 </button>
               );
@@ -532,17 +604,15 @@ export const DiscoverView: React.FC<DiscoverViewProps> = ({ app, initialFilter, 
         </div>
       </aside>
       <div className="min-w-0 flex-1 overflow-y-auto">
-        {imagesOnly ? (
-          selectedImage && (
-            <ImageModelDetail
-              key={selectedImage.id}
-              model={selectedImage}
-              app={app}
-              onRun={onRun}
-              onShowDownloads={onShowDownloads}
-            />
-          )
-        ) : selected ? (
+        {selectedImage ? (
+          <ImageModelDetail
+            key={selectedImage.id}
+            model={selectedImage}
+            app={app}
+            onRun={onRun}
+            onShowDownloads={onShowDownloads}
+          />
+        ) : imagesOnly ? null : selected ? (
           <Detail
             key={selected}
             repoId={selected}

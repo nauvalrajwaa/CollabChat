@@ -293,6 +293,8 @@ class HubModelSummary(BaseModel):
     supports_tools: bool | None = None
     # Set for models that belong to an image model but do not create images.
     image_note: str | None = None
+    # An image model from Hugging Face. Only the ones in image_models can run here.
+    creates_images: bool = False
     recommended_engine: EngineType = "llama.cpp"
     default_quant: str | None = None
     default_filename: str | None = None

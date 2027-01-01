@@ -319,14 +319,22 @@ export function clearEngineLogs(): Promise<{ ok: boolean }> {
 
 // ---------- Hugging Face & Unsloth Hub ----------
 
-export type HubFilter = "all" | "unsloth" | "vision" | "vllm" | "images";
+export type HubFilter =
+  | "all"
+  | "tools"
+  | "reasoning"
+  | "coding"
+  | "vision"
+  | "images"
+  | "unsloth"
+  | "vllm";
 
 export function searchHubModels(
   query: string,
   filter: HubFilter,
   signal?: AbortSignal
 ): Promise<HubModelSummary[]> {
-  const qs = new URLSearchParams({ q: query, filter_tag: filter, limit: "40" });
+  const qs = new URLSearchParams({ q: query, filter_tag: filter, limit: "40", image_models: "true" });
   return requestJson<HubModelSummary[]>(`/api/hub/search?${qs.toString()}`, {
     signal,
   });

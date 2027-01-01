@@ -430,8 +430,11 @@ async def hub_search(
     filter_tag: str = Query(default="all"),
     gpu: GpuTier = Query(default="L4"),
     limit: int = Query(default=24, ge=1, le=60),
+    image_models: bool = Query(default=False),
 ) -> list[HubModelSummary]:
-    return await hf_hub.search_models(q=q, filter_tag=filter_tag, gpu=gpu, limit=limit)
+    return await hf_hub.search_models(
+        q=q, filter_tag=filter_tag, gpu=gpu, limit=limit, image_models=image_models
+    )
 
 
 @app.get("/api/hub/image-models", response_model=list[ImageModel])

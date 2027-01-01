@@ -256,6 +256,8 @@ export interface HubModelSummary {
   supports_tools: boolean | null;
   /** Set for a model that belongs to an image model but creates no images. */
   image_note: string | null;
+  /** An image model from Hugging Face, which CollabChat cannot run as it is. */
+  creates_images: boolean;
   recommended_engine: EngineType;
   default_quant: string | null;
   default_filename: string | null;

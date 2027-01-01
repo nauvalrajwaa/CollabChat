@@ -270,6 +270,8 @@ async def test_tables_of_all_versions_are_found_without_reading_each_vocabulary(
         ("engram/Qwen4-35B-A3B-engram-Q5_1.gguf", True),
         ("mtp-Qwen4-35B-A3B-Q8_0.gguf", True),
         ("MTP/head.gguf", True),
+        ("FLUX-3-Image-Klein-pup-LoRA.gguf", True),
+        ("Muse-Glimmer-Hermes-LoRA-Q4_K_M.gguf", False),
         ("Qwen4-35B-A3B-Q8_0.gguf", False),
         ("Q4_K_M/model-Q4_K_M.gguf", False),
     ],

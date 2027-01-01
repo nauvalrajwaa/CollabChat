@@ -1,5 +1,11 @@
 # PROGRESS.md — CollabChat
 
+## 2027-01-01 - Kategori lengkap di Discover
+- Kategori: All, Calls tools, Thinks first, Coding, Reads images, Creates images, Unsloth, vLLM. Tiap baris menyebut kemampuan model.
+- Sebab kebingungan user: pencarian "flux" diam-diam membuang model pembuat gambar, sehingga hanya "pup" yang tersisa. Kini tampil dan diberi tanda; yang bisa dijalankan berada paling atas.
+- "Thinks first" dibaca dari chat template, bukan dari nama (Qwen3-Coder dulu salah tanda). Berkas LoRA tidak lagi ditawarkan sebagai model.
+- Uji: 194 pytest dan 5 tes Electron lulus, app terpasang, pencarian nyata di Hugging Face, layar dilihat di salinan uji. Hermes Agent memakai alamat `:1234/v1` menurut dokumentasinya; BELUM dicoba nyata.
+
 ## 2027-01-01 - Balasan panjang, akses web di chat, model gambar
 - Balasan terpotong: batas bawaan 2.048 token ikut terpakai "thinking". Kini tanpa batas; thinking di llama.cpp paling banyak separuh sisa ruang. Chat lama dengan batas 2.048 ikut dilepas.
 - Baru `web_tools.py`: `web_search` (ddgs, tanpa API key) dan `open_page`, berjalan di Mac, dengan sakelar globe. Alamat jaringan lokal ditolak; hanya alamat dari user, pencarian, atau halaman yang dibuka.
